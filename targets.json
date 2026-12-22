@@ -1,0 +1,61 @@
+{
+  "retry_wait_seconds": 10,
+  "max_retries": 1,
+  "health_file": "run_health.json",
+  "sites": {
+    "hobbiesville": {
+      "base_url": "https://www.hobbiesville.com",
+      "seo_link_selector": ".shopify-collection-seo-results__list a.shopify-collection-seo-results__link",
+      "limit": 30,
+      "notes": "Extracts newest items directly from first-party Shopify HTML (?sort_by=created-descending) and /collections/<handle>/products.json (with /products/<handle>.js fallback), avoiding third-party storepass.co."
+    },
+    "laytongaming": {
+      "base_url": "https://laytongaming.com",
+      "confirm_sort_selector": "select#SortBy",
+      "confirm_sort_value": "created-descending",
+      "count_selector": ".filters-toolbar__product-count",
+      "item_selector": "#Collection ul.grid--view-items > li.grid__item--collection-template",
+      "link_selector": "a.grid-view-item__link",
+      "title_selector": ".grid-view-item__title",
+      "price_selector": "dl.price",
+      "sold_out_rule": "Sold Out if dl.price.price--sold-out or visible .price__badge--sold-out else In Stock"
+    }
+  },
+  "targets": [
+    {
+      "id": "mtg_all",
+      "site": "hobbiesville",
+      "name": "Hobbiesville — MTG (All)",
+      "state_file": "baselines/hobbiesville-mtg-all.json",
+      "url": "https://www.hobbiesville.com/collections/magic-the-gathering?sort_by=created-descending"
+    },
+    {
+      "id": "mtg_booster_boxes",
+      "site": "hobbiesville",
+      "name": "Hobbiesville — MTG Booster Boxes",
+      "state_file": "baselines/hobbiesville-mtg-booster-boxes.json",
+      "url": "https://www.hobbiesville.com/collections/magic-the-gathering-booster-boxes?sort_by=created-descending"
+    },
+    {
+      "id": "mtg_collection_boxes",
+      "site": "hobbiesville",
+      "name": "Hobbiesville — MTG Collection Boxes",
+      "state_file": "baselines/hobbiesville-mtg-collection-boxes.json",
+      "url": "https://www.hobbiesville.com/collections/magic-the-gathering-collection-boxes?sort_by=created-descending"
+    },
+    {
+      "id": "magic_online",
+      "site": "laytongaming",
+      "name": "Layton Gaming — Magic Online",
+      "state_file": "baselines/laytongaming-magic-online.json",
+      "url": "https://laytongaming.com/collections/magic-online?srsltid=AY6E960qd1QMx6HK2KcGSGMCk_9Dv5GMTLEC5yTp5YH0O-LHNr1V3TtB&sort_by=created-descending"
+    },
+    {
+      "id": "pokemon_online",
+      "site": "laytongaming",
+      "name": "Layton Gaming — Pokémon Online",
+      "state_file": "baselines/laytongaming-pokemon-online.json",
+      "url": "https://laytongaming.com/collections/pokemon-online?srsltid=AY6E9617FjlCpKhKYXre1ctgaZkuZrSUmrDHEn3R6Dco8HSA1j9Y-cUW&sort_by=created-descending"
+    }
+  ]
+}

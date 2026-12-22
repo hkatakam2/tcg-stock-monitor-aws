@@ -1,0 +1,5 @@
+# Minimal dependency for local macOS runs (STATE_BACKEND=local).
+# Local mode does not require boto3 or awslambdaric, and on macOS it
+# automatically falls back to /Applications/Google Chrome.app if Playwright's
+# bundled Chromium isn't installed.
+playwright==1.52.0

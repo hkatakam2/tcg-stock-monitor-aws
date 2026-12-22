@@ -1,0 +1,296 @@
+"""Unit tests for src/scraper.py using mocked Playwright objects."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any, Dict, Iterator, List
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from src import scraper  # noqa: E402
+
+
+class _FakePage:
+    def __init__(self) -> None:
+        self.url = ""
+        self.visited_urls: List[str] = []
+        self.waited_selectors: List[str] = []
+        self.waited_functions: List[str] = []
+        self.evaluated_scripts: List[str] = []
+        self.event_handlers: Dict[str, Any] = {}
+        self.closed = False
+
+    def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 30000) -> Any:
+        self.url = url
+        self.visited_urls.append(url)
+        return type("Resp", (), {"status": 200})()
+
+    def title(self) -> str:
+        return "Fake Page Title"
+
+    def on(self, event: str, handler: Any) -> None:
+        self.event_handlers[event] = handler
+
+    def wait_for_selector(self, selector: str, timeout: int = 30000) -> None:
+        self.waited_selectors.append(selector)
+
+    def wait_for_function(self, script: str, arg: Any = None, timeout: int = 30000) -> None:
+        self.waited_functions.append(script)
+
+    def evaluate(self, script: str, arg: Any = None) -> Any:
+        self.evaluated_scripts.append(script)
+        if script == scraper._DIAG_JS:
+            return {"selector_total": 3, "selector_visible": 0, "body_snippet": "Just a moment..."}
+        return [{"title": "Sample", "url": "/products/sample", "price": "$10.00", "availability": "In Stock"}]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeContext:
+    def __init__(self) -> None:
+        self.pages: List[_FakePage] = []
+        self.closed = False
+
+    def new_page(self) -> _FakePage:
+        page = _FakePage()
+        self.pages.append(page)
+        return page
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeBrowser:
+    def __init__(self) -> None:
+        self.contexts: List[_FakeContext] = []
+
+    def new_context(self, user_agent: str = "", viewport: Any = None) -> _FakeContext:
+        ctx = _FakeContext()
+        self.contexts.append(ctx)
+        return ctx
+
+
+class ScraperTests(unittest.TestCase):
+    def _launcher(self, browser: _FakeBrowser):
+        @contextmanager
+        def _cm() -> Iterator[_FakeBrowser]:
+            yield browser
+
+        return _cm
+
+    def test_retries_on_exception_and_empty_items_and_isolates_errors(self) -> None:
+        browser = _FakeBrowser()
+        sleeps: List[float] = []
+        calls = {"flaky": 0, "empty": 0, "broken": 0}
+
+        def flaky_extractor(page: Any, site_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+            calls["flaky"] += 1
+            if calls["flaky"] == 1:
+                raise RuntimeError("transient timeout")
+            return [{"title": "Box A", "url": "/products/box-a", "price": "$99.00", "availability": "In Stock"}]
+
+        def empty_extractor(page: Any, site_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+            calls["empty"] += 1
+            return []
+
+        def broken_extractor(page: Any, site_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+            calls["broken"] += 1
+            raise RuntimeError("blocked by challenge")
+
+        cfg = {
+            "max_retries": 1,
+            "retry_wait_seconds": 5,
+            "sites": {
+                "flaky": {},
+                "empty": {},
+                "broken": {},
+            },
+            "targets": [
+                {"id": "t_flaky", "site": "flaky", "url": "https://example.com/flaky"},
+                {"id": "t_empty", "site": "empty", "url": "https://example.com/empty"},
+                {"id": "t_broken", "site": "broken", "url": "https://example.com/broken"},
+                {"id": "t_unknown", "site": "nope", "url": "https://example.com/unknown"},
+            ],
+        }
+
+        res = scraper.scrape_all_targets(
+            cfg,
+            browser_launcher=self._launcher(browser),
+            sleep_fn=sleeps.append,
+            extractors={
+                "flaky": flaky_extractor,
+                "empty": empty_extractor,
+                "broken": broken_extractor,
+            },
+        )
+        targets = res["targets"]
+        self.assertTrue(targets["t_flaky"]["ok"])
+        self.assertEqual(len(targets["t_flaky"]["items"]), 1)
+        self.assertEqual(calls["flaky"], 2)
+
+        self.assertFalse(targets["t_empty"]["ok"])
+        self.assertIn("0 items", targets["t_empty"]["error"])
+        self.assertEqual(calls["empty"], 2)
+
+        self.assertFalse(targets["t_broken"]["ok"])
+        self.assertIn("blocked by challenge", targets["t_broken"]["error"])
+        self.assertEqual(calls["broken"], 2)
+
+        self.assertFalse(targets["t_unknown"]["ok"])
+        self.assertIn("Unknown site extractor", targets["t_unknown"]["error"])
+
+        self.assertEqual(sleeps, [5, 5, 5])
+        # One fresh context per scraped target (unknown site is skipped before launch).
+        self.assertEqual(len(browser.contexts), 3)
+        self.assertTrue(all(ctx.closed for ctx in browser.contexts))
+        self.assertTrue(all(p.closed for ctx in browser.contexts for p in ctx.pages))
+
+    def test_browser_crash_is_isolated_per_target(self) -> None:
+        launches = {"n": 0}
+
+        @contextmanager
+        def crashing_launcher() -> Iterator[_FakeBrowser]:
+            launches["n"] += 1
+            if launches["n"] == 1:
+                raise RuntimeError("Target page, context or browser has been closed")
+            yield _FakeBrowser()
+
+        cfg = {
+            "max_retries": 0,
+            "retry_wait_seconds": 0,
+            "sites": {"s": {}},
+            "targets": [
+                {"id": "a", "site": "s", "url": "https://example.com/a"},
+                {"id": "b", "site": "s", "url": "https://example.com/b"},
+            ],
+        }
+        ok_extractor = lambda page, site_cfg: [{"title": "X", "url": "/products/x", "availability": "In Stock"}]
+        res = scraper.scrape_all_targets(
+            cfg, browser_launcher=crashing_launcher, sleep_fn=lambda s: None, extractors={"s": ok_extractor}
+        )
+        self.assertFalse(res["targets"]["a"]["ok"])
+        self.assertIn("Browser failure", res["targets"]["a"]["error"])
+        self.assertTrue(res["targets"]["b"]["ok"])
+
+    def test_site_extractor_selectors(self) -> None:
+        hv_page = _FakePage()
+        items = scraper.extract_hobbiesville(
+            hv_page,
+            {"seo_link_selector": ".shopify-collection-seo-results__list a.shopify-collection-seo-results__link"},
+        )
+        self.assertEqual(hv_page.waited_functions, [])
+        self.assertEqual(hv_page.waited_selectors, [])
+        self.assertEqual(hv_page.evaluated_scripts, [scraper._HOBBIESVILLE_JS])
+        self.assertEqual(len(items), 1)
+
+        lg_page = _FakePage()
+        items = scraper.extract_laytongaming(
+            lg_page, {"item_selector": "#Collection ul.grid--view-items > li.grid__item--collection-template"}
+        )
+        self.assertEqual(
+            lg_page.waited_selectors,
+            ["#Collection ul.grid--view-items > li.grid__item--collection-template"],
+        )
+        self.assertEqual(len(items), 1)
+
+    def test_failure_emits_structured_scrape_diag_log(self) -> None:
+        browser = _FakeBrowser()
+        cfg = {
+            "max_retries": 0,
+            "retry_wait_seconds": 0,
+            "sites": {"hv": {"wait_selector": ".store-pass-product"}},
+            "targets": [{"id": "mtg_all", "site": "hv", "url": "https://www.hobbiesville.com/mtg"}],
+        }
+
+        def failing_extractor(page: Any, site_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+            raise TimeoutError("wait_for_function timed out")
+
+        stdout = io.StringIO()
+        with patch.object(sys, "stdout", stdout):
+            res = scraper.scrape_all_targets(
+                cfg,
+                browser_launcher=self._launcher(browser),
+                sleep_fn=lambda s: None,
+                extractors={"hv": failing_extractor},
+            )
+
+        self.assertFalse(res["targets"]["mtg_all"]["ok"])
+        lines = [line for line in stdout.getvalue().splitlines() if line.startswith("[scrape-diag]")]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("mtg_all", lines[0])
+        payload = json.loads(lines[0].split(": ", 1)[1])
+        self.assertEqual(payload["http_status"], 200)
+        self.assertEqual(payload["final_url"], "https://www.hobbiesville.com/mtg")
+        self.assertEqual(payload["title"], "Fake Page Title")
+        self.assertEqual(payload["selector_total"], 3)
+        self.assertEqual(payload["selector_visible"], 0)
+        self.assertEqual(payload["body_snippet"], "Just a moment...")
+
+    def test_cross_platform_user_agent_and_chromium_args(self) -> None:
+        self.assertEqual(scraper._default_user_agent("darwin"), scraper.MACOS_USER_AGENT)
+        self.assertEqual(scraper._default_user_agent("linux"), scraper.DEFAULT_USER_AGENT)
+
+        mac_args = scraper._chromium_launch_args(platform="darwin", env={})
+        self.assertEqual(mac_args, ["--disable-gpu"])
+        self.assertNotIn("--single-process", mac_args)
+        self.assertNotIn("--no-zygote", mac_args)
+        self.assertNotIn("--no-sandbox", mac_args)
+
+        linux_args = scraper._chromium_launch_args(platform="linux", env={})
+        self.assertIn("--no-sandbox", linux_args)
+        self.assertNotIn("--single-process", linux_args)
+        self.assertNotIn("--no-zygote", linux_args)
+
+        lambda_args = scraper._chromium_launch_args(
+            platform="linux", env={"AWS_LAMBDA_FUNCTION_NAME": "tcg-stock-monitor"}
+        )
+        self.assertIn("--single-process", lambda_args)
+        self.assertIn("--no-zygote", lambda_args)
+
+    def test_launch_chromium_macos_fallback_and_executable_override(self) -> None:
+        calls: List[Dict[str, Any]] = []
+
+        class _FakeChromium:
+            def __init__(self, fail_default: bool = False) -> None:
+                self.fail_default = fail_default
+
+            def launch(self, **kwargs: Any) -> str:
+                calls.append(kwargs)
+                if self.fail_default and "executable_path" not in kwargs:
+                    raise RuntimeError("Executable doesn't exist at /ms-playwright/chromium")
+                return "browser"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_chrome = Path(tmpdir) / "Google Chrome"
+            fake_chrome.write_text("", encoding="utf-8")
+
+            res = scraper._launch_chromium(
+                _FakeChromium(fail_default=True),
+                platform="darwin",
+                env={},
+                mac_chrome_path=fake_chrome,
+            )
+            self.assertEqual(res, "browser")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1]["executable_path"], str(fake_chrome))
+
+            calls.clear()
+            res2 = scraper._launch_chromium(
+                _FakeChromium(fail_default=True),
+                platform="linux",
+                env={"CHROME_EXECUTABLE_PATH": "/usr/bin/custom-chrome"},
+                mac_chrome_path=fake_chrome,
+            )
+            self.assertEqual(res2, "browser")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["executable_path"], "/usr/bin/custom-chrome")
+
+
+if __name__ == "__main__":
+    unittest.main()

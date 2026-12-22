@@ -1,0 +1,6 @@
+# Chromium browsers are pre-installed in the base Docker image
+# (mcr.microsoft.com/playwright/python:v1.52.0-noble, at /ms-playwright),
+# but the Python package must be pinned to the matching version.
+playwright==1.52.0
+boto3>=1.35,<2
+awslambdaric>=2.2,<3
