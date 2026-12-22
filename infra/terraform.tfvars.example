@@ -1,0 +1,16 @@
+aws_region         = "us-east-1"
+project_name        = "tcg-stock-monitor"
+schedule_expression = "rate(1 hour)"
+schedule_timezone   = "America/Los_Angeles"
+schedule_enabled    = true
+
+# Optional: comma-separated filters for debugging specific sites or targets (leave empty for all).
+# enabled_sites   = ""
+# enabled_targets = ""
+
+# Paste your Discord channel webhook URL here (keep infra/terraform.tfvars out of git).
+discord_webhook_url = ""
+
+# Optional: set an email address to enable a $5/month AWS Budget alert.
+monthly_budget_usd = 5
+budget_alert_email = ""
