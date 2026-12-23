@@ -495,7 +495,7 @@ class HandlerTests(unittest.TestCase):
                                 {
                                     "title": "Old Box",
                                     "url": "https://www.hobbiesville.com/products/old-box",
-                                    "price": "CA$100.00",
+                                    "price": "$100.00",
                                     "availability": "Sold Out",
                                 }
                             ],
@@ -517,13 +517,13 @@ class HandlerTests(unittest.TestCase):
                                 {
                                     "title": "Old Box",
                                     "url": "https://www.hobbiesville.com/products/old-box",
-                                    "price": "CA$100.00",
+                                    "price": "$100.00",
                                     "availability": "Sold Out",
                                 },
                                 {
                                     "title": "Expanded Box",
                                     "url": "https://www.hobbiesville.com/products/expanded-box",
-                                    "price": "CA$150.00",
+                                    "price": "$150.00",
                                     "availability": "In Stock",
                                 },
                             ],
@@ -559,7 +559,7 @@ class HandlerTests(unittest.TestCase):
                                 {
                                     "title": "Old Box",
                                     "url": "https://www.hobbiesville.com/products/old-box",
-                                    "price": "CA$100.00",
+                                    "price": "$100.00",
                                     "availability": "Sold Out",
                                 }
                             ],

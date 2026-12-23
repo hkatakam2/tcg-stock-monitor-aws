@@ -6,12 +6,14 @@
     "hobbiesville": {
       "base_url": "https://www.hobbiesville.com",
       "max_pages": 40,
-      "currency_prefix": "CA$",
-      "notes": "Paginates all pages of first-party Shopify /collections/<handle>/products.json?limit=250&page=N for full-catalog tracking, avoiding third-party storepass.co."
+      "currency": "USD",
+      "currency_prefix": "$",
+      "notes": "Paginates all pages of first-party Shopify /collections/<handle>/products.json?limit=250&page=N&currency=USD for full-catalog USD tracking, avoiding third-party storepass.co."
     },
     "laytongaming": {
       "base_url": "https://laytongaming.com",
       "max_pages": 40,
+      "currency": "USD",
       "currency_prefix": "$",
       "confirm_sort_selector": "select#SortBy",
       "confirm_sort_value": "created-descending",
@@ -21,7 +23,7 @@
       "title_selector": ".grid-view-item__title",
       "price_selector": "dl.price",
       "sold_out_rule": "Sold Out if dl.price.price--sold-out or visible .price__badge--sold-out else In Stock",
-      "notes": "Paginates all pages of first-party Shopify /collections/<handle>/products.json?limit=250&page=N for full-catalog tracking, falling back to DOM grid extraction if page 1 products.json is unavailable."
+      "notes": "Paginates all pages of first-party Shopify /collections/<handle>/products.json?limit=250&page=N&currency=USD for full-catalog USD tracking, falling back to DOM grid extraction if page 1 products.json is unavailable."
     }
   },
   "targets": [

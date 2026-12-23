@@ -69,10 +69,19 @@ class _FakeContext:
 class _FakeBrowser:
     def __init__(self) -> None:
         self.contexts: List[_FakeContext] = []
+        self.context_options: List[Dict[str, Any]] = []
 
-    def new_context(self, user_agent: str = "", viewport: Any = None) -> _FakeContext:
+    def new_context(
+        self,
+        user_agent: str = "",
+        viewport: Any = None,
+        locale: str = "",
+    ) -> _FakeContext:
         ctx = _FakeContext()
         self.contexts.append(ctx)
+        self.context_options.append(
+            {"user_agent": user_agent, "viewport": viewport, "locale": locale}
+        )
         return ctx
 
 
@@ -349,6 +358,128 @@ class ScraperTests(unittest.TestCase):
         self.assertIn("(after 2 attempt(s))", res["targets"]["fail"]["error"])
         self.assertEqual(calls["fail"], 2)
         self.assertEqual(sleeps, [3, 3])
+
+    def test_apply_url_currency(self) -> None:
+        self.assertEqual(
+            scraper._apply_url_currency("https://www.hobbiesville.com/collections/mtg", "USD"),
+            "https://www.hobbiesville.com/collections/mtg?currency=USD",
+        )
+        self.assertEqual(
+            scraper._apply_url_currency(
+                "https://laytongaming.com/collections/magic-online?srsltid=abc123&sort_by=created-descending",
+                "usd",
+            ),
+            "https://laytongaming.com/collections/magic-online?srsltid=abc123&sort_by=created-descending&currency=USD",
+        )
+        self.assertEqual(
+            scraper._apply_url_currency(
+                "https://www.hobbiesville.com/collections/mtg?sort_by=created-descending&CURRENCY=CAD",
+                "USD",
+            ),
+            "https://www.hobbiesville.com/collections/mtg?sort_by=created-descending&currency=USD",
+        )
+        bare = "https://www.hobbiesville.com/collections/mtg?sort_by=created-descending"
+        self.assertEqual(scraper._apply_url_currency(bare, None), bare)
+        self.assertEqual(scraper._apply_url_currency(bare, ""), bare)
+
+    def test_scrape_all_targets_passes_locale_and_currency_param(self) -> None:
+        browser = _FakeBrowser()
+        cfg = {
+            "max_retries": 0,
+            "retry_wait_seconds": 0,
+            "sites": {
+                "default_site": {"currency": "USD"},
+                "override_site": {"currency": "USD", "locale": "en-CA"},
+            },
+            "targets": [
+                {
+                    "id": "t_default",
+                    "site": "default_site",
+                    "url": "https://www.hobbiesville.com/collections/mtg?sort_by=created-descending",
+                },
+                {
+                    "id": "t_override",
+                    "site": "override_site",
+                    "url": "https://www.hobbiesville.com/collections/other",
+                },
+            ],
+        }
+        ok_extractor = lambda page, site_cfg: [
+            {"title": "Box", "url": "/products/box", "price": "$10.00", "availability": "In Stock"}
+        ]
+        res = scraper.scrape_all_targets(
+            cfg,
+            browser_launcher=self._launcher(browser),
+            sleep_fn=lambda s: None,
+            extractors={"default_site": ok_extractor, "override_site": ok_extractor},
+        )
+        self.assertTrue(res["targets"]["t_default"]["ok"])
+        self.assertTrue(res["targets"]["t_override"]["ok"])
+        self.assertEqual(browser.context_options[0]["locale"], "en-US")
+        self.assertEqual(browser.context_options[1]["locale"], "en-CA")
+        self.assertEqual(
+            browser.contexts[0].pages[0].visited_urls,
+            ["https://www.hobbiesville.com/collections/mtg?sort_by=created-descending&currency=USD"],
+        )
+        self.assertEqual(
+            browser.contexts[1].pages[0].visited_urls,
+            ["https://www.hobbiesville.com/collections/other?currency=USD"],
+        )
+
+    def test_single_target_worker_passes_locale_and_currency_param(self) -> None:
+        browser = _FakeBrowser()
+        worker_input = json.dumps(
+            {
+                "target_cfg": {
+                    "id": "mtg_all",
+                    "site": "hobbiesville",
+                    "url": "https://www.hobbiesville.com/collections/magic-the-gathering?sort_by=created-descending",
+                },
+                "site_cfg": {"currency": "USD", "currency_prefix": "$"},
+            }
+        )
+        ok_extractor = lambda page, site_cfg: [
+            {"title": "Box", "url": "/products/box", "price": "$10.00", "availability": "In Stock"}
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result_file = Path(tmpdir) / "result.json"
+            with (
+                patch.object(sys, "stdin", io.StringIO(worker_input)),
+                patch.object(scraper, "_default_browser_launcher", self._launcher(browser)),
+                patch.dict(scraper.SITE_EXTRACTORS, {"hobbiesville": ok_extractor}, clear=False),
+            ):
+                rc = scraper._run_single_target_worker_cli(str(result_file))
+            self.assertEqual(rc, 0)
+            payload = json.loads(result_file.read_text(encoding="utf-8"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(browser.context_options[0]["locale"], "en-US")
+        self.assertEqual(
+            browser.contexts[0].pages[0].visited_urls,
+            [
+                "https://www.hobbiesville.com/collections/magic-the-gathering"
+                "?sort_by=created-descending&currency=USD"
+            ],
+        )
+
+    def test_shopify_js_enforces_usd_and_no_cad_prefix(self) -> None:
+        for script in (scraper._HOBBIESVILLE_JS, scraper._LAYTONGAMING_JS):
+            self.assertNotIn("CA$", script)
+            self.assertIn("products.json?limit=250&page=${pageNum}${currencyQuery}", script)
+            self.assertIn("&currency=${encodeURIComponent(targetCurrency)}", script)
+            self.assertIn("/cart.js?currency=${encodeURIComponent(targetCurrency)}", script)
+            self.assertIn("Expected currency ${targetCurrency}, got", script)
+
+    def test_targets_json_uses_usd_for_all_sites(self) -> None:
+        targets_path = Path(__file__).resolve().parent.parent / "targets.json"
+        raw = targets_path.read_text(encoding="utf-8")
+        self.assertNotIn("CA$", raw)
+        cfg = json.loads(raw)
+        sites = cfg.get("sites") or {}
+        self.assertTrue(sites)
+        for site_id, site_cfg in sites.items():
+            with self.subTest(site=site_id):
+                self.assertEqual(site_cfg.get("currency"), "USD")
+                self.assertEqual(site_cfg.get("currency_prefix"), "$")
 
 
 if __name__ == "__main__":

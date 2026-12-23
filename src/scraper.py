@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 DEFAULT_USER_AGENT = (
@@ -37,9 +38,25 @@ CHROMIUM_LAUNCH_ARGS = [
 ]
 
 DEFAULT_VIEWPORT = {"width": 1440, "height": 900}
+DEFAULT_LOCALE = "en-US"
 DEFAULT_TIMEOUT_MS = 30_000
 DEFAULT_FETCH_TIMEOUT_MS = 20_000
 DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 60
+
+
+def _apply_url_currency(url: str, currency: Optional[str]) -> str:
+    """Return url with the currency query parameter set, or unchanged if empty."""
+    code = str(currency or "").strip().upper()
+    if not code:
+        return url
+    parts = urlsplit(url)
+    params = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() != "currency"
+    ]
+    params.append(("currency", code))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
 
 
 _DIAG_JS = """
@@ -71,7 +88,10 @@ _HOBBIESVILLE_JS = """
 async (cfg) => {
   const maxPages = Math.max(1, Number(cfg.max_pages || 40));
   const limit = Number(cfg.limit || 0);
-  const currencyPrefix = String(cfg.currency_prefix || "CA$");
+  const currencyPrefix = String(cfg.currency_prefix || "$");
+  const rawCurrency = cfg.currency === undefined || cfg.currency === null ? "USD" : cfg.currency;
+  const targetCurrency = String(rawCurrency).trim().toUpperCase();
+  const currencyQuery = targetCurrency ? `&currency=${encodeURIComponent(targetCurrency)}` : "";
   const pathMatch = window.location.pathname.match(/\\/collections\\/([^/?#]+)/i);
   if (!pathMatch) {
     throw new Error("Could not parse collection handle from " + window.location.pathname);
@@ -89,10 +109,26 @@ async (cfg) => {
     }
   };
 
+  if (targetCurrency) {
+    let activeCurrency = String(
+      (window.Shopify && window.Shopify.currency && window.Shopify.currency.active) || ""
+    ).trim().toUpperCase();
+    if (!activeCurrency || activeCurrency !== targetCurrency) {
+      const cartResp = await fetchWithTimeout(`/cart.js?currency=${encodeURIComponent(targetCurrency)}`);
+      if (cartResp.ok) {
+        const cartData = await cartResp.json();
+        activeCurrency = String((cartData && cartData.currency) || "").trim().toUpperCase();
+      }
+    }
+    if (activeCurrency && activeCurrency !== targetCurrency) {
+      throw new Error(`Expected currency ${targetCurrency}, got ${activeCurrency}`);
+    }
+  }
+
   const seen = new Set();
   const products = [];
   for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
-    const url = `/collections/${collectionHandle}/products.json?limit=250&page=${pageNum}`;
+    const url = `/collections/${collectionHandle}/products.json?limit=250&page=${pageNum}${currencyQuery}`;
     const resp = await fetchWithTimeout(url);
     if (!resp.ok) {
       throw new Error(`Shopify products.json ${url} returned HTTP ${resp.status}`);
@@ -234,6 +270,12 @@ async (cfg) => {
   const maxPages = Math.max(1, Number(cfg.max_pages || 40));
   const limit = Number(cfg.limit || 0);
   const currencyPrefix = String(cfg.currency_prefix || "$");
+  const rawCurrency = cfg.currency === undefined || cfg.currency === null ? "USD" : cfg.currency;
+  const targetCurrency = String(rawCurrency).trim().toUpperCase();
+  const currencyQuery = targetCurrency ? `&currency=${encodeURIComponent(targetCurrency)}` : "";
+  const pageCurrency = String(
+    (window.Shopify && window.Shopify.currency && window.Shopify.currency.active) || ""
+  ).trim().toUpperCase();
   const pathMatch = (window.location.pathname || "").match(/\\/collections\\/([^/?#]+)/i);
 
   const normalizeImageUrl = (raw) => {
@@ -312,7 +354,7 @@ async (cfg) => {
     let page1Available = false;
 
     for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
-      const url = `/collections/${collectionHandle}/products.json?limit=250&page=${pageNum}`;
+      const url = `/collections/${collectionHandle}/products.json?limit=250&page=${pageNum}${currencyQuery}`;
       let resp;
       try {
         resp = await fetchWithTimeout(url);
@@ -344,6 +386,21 @@ async (cfg) => {
     }
 
     if (page1Available && products.length > 0) {
+      if (targetCurrency) {
+        let activeCurrency = pageCurrency;
+        if (!activeCurrency || activeCurrency !== targetCurrency) {
+          const cartResp = await fetchWithTimeout(
+            `/cart.js?currency=${encodeURIComponent(targetCurrency)}`
+          );
+          if (cartResp.ok) {
+            const cartData = await cartResp.json();
+            activeCurrency = String((cartData && cartData.currency) || "").trim().toUpperCase();
+          }
+        }
+        if (activeCurrency && activeCurrency !== targetCurrency) {
+          throw new Error(`Expected currency ${targetCurrency}, got ${activeCurrency}`);
+        }
+      }
       products.sort(
         (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
       );
@@ -403,6 +460,10 @@ async (cfg) => {
         };
       });
     }
+  }
+
+  if (targetCurrency && pageCurrency && pageCurrency !== targetCurrency) {
+    throw new Error(`Expected currency ${targetCurrency}, got ${pageCurrency}`);
   }
 
   const itemSelector =
@@ -696,7 +757,8 @@ def _scrape_single_target(
                 page.on("response", _on_response)
                 page.on("requestfailed", _on_request_failed)
 
-            resp = page.goto(url, wait_until="domcontentloaded", timeout=DEFAULT_TIMEOUT_MS)
+            nav_url = _apply_url_currency(url, site_cfg.get("currency"))
+            resp = page.goto(nav_url, wait_until="domcontentloaded", timeout=DEFAULT_TIMEOUT_MS)
             http_status = getattr(resp, "status", None) if resp is not None else None
             items = extractor(page, site_cfg)
             if not items:
@@ -820,11 +882,13 @@ def _run_single_target_worker_cli(result_file: str) -> int:
         else:
             effective_site_cfg = dict(site_cfg)
             effective_site_cfg.setdefault("fetch_timeout_ms", DEFAULT_FETCH_TIMEOUT_MS)
+            locale = str(effective_site_cfg.get("locale") or DEFAULT_LOCALE).strip() or DEFAULT_LOCALE
             try:
                 with _default_browser_launcher() as browser:
                     context = browser.new_context(
                         user_agent=_default_user_agent(),
                         viewport=DEFAULT_VIEWPORT,
+                        locale=locale,
                     )
                     if hasattr(context, "set_default_timeout"):
                         context.set_default_timeout(DEFAULT_TIMEOUT_MS)
@@ -887,6 +951,7 @@ def scrape_all_targets(
             continue
         site_cfg = dict(sites_cfg.get(site_id) or {})
         site_cfg.setdefault("fetch_timeout_ms", DEFAULT_FETCH_TIMEOUT_MS)
+        locale = str(site_cfg.get("locale") or DEFAULT_LOCALE).strip() or DEFAULT_LOCALE
 
         started = time.monotonic()
         if use_in_process:
@@ -897,6 +962,7 @@ def scrape_all_targets(
                     context = browser.new_context(
                         user_agent=_default_user_agent(),
                         viewport=DEFAULT_VIEWPORT,
+                        locale=locale,
                     )
                     if hasattr(context, "set_default_timeout"):
                         context.set_default_timeout(DEFAULT_TIMEOUT_MS)
