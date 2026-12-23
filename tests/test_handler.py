@@ -468,6 +468,97 @@ class HandlerTests(unittest.TestCase):
             self.assertEqual(status_payload["targets"][0]["id"], "mtg_all")
             self.assertFalse(status_payload["targets"][0]["baseline_exists"])
 
+    def test_suppress_notifications_uploads_state_without_calling_notify(self) -> None:
+        s3 = _FakeS3Client()
+        store = handler.S3StateStore(bucket="test-bucket", prefix="prod", s3_client=s3)
+        sent_notifications: List[Dict[str, Any]] = []
+
+        def fake_notify(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            sent_notifications.append({"url": url, "payload": payload})
+            return {"sent": True, "status": 204}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = self._write_config(tmpdir)
+            handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/abc",
+                scrape_fn=lambda _: {
+                    "targets": {
+                        "mtg_all": {
+                            "ok": True,
+                            "items": [
+                                {
+                                    "title": "Old Box",
+                                    "url": "https://www.hobbiesville.com/products/old-box",
+                                    "price": "CA$100.00",
+                                    "availability": "Sold Out",
+                                }
+                            ],
+                        }
+                    }
+                },
+                notify_fn=fake_notify,
+            )
+
+            res = handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/abc",
+                scrape_fn=lambda _: {
+                    "targets": {
+                        "mtg_all": {
+                            "ok": True,
+                            "items": [
+                                {
+                                    "title": "Old Box",
+                                    "url": "https://www.hobbiesville.com/products/old-box",
+                                    "price": "CA$100.00",
+                                    "availability": "Sold Out",
+                                },
+                                {
+                                    "title": "Expanded Box",
+                                    "url": "https://www.hobbiesville.com/products/expanded-box",
+                                    "price": "CA$150.00",
+                                    "availability": "In Stock",
+                                },
+                            ],
+                        }
+                    }
+                },
+                notify_fn=fake_notify,
+                suppress_notifications=True,
+            )
+            self.assertEqual(res["summary"]["new_in_stock_count"], 1)
+            self.assertEqual(len(res["state_uploaded"]), 2)
+            self.assertEqual(
+                res["notification"],
+                {"sent": False, "reason": "notifications_suppressed"},
+            )
+            self.assertEqual(sent_notifications, [])
+            saved = json.loads(
+                s3.objects["test-bucket/prod/baselines/hobbiesville-mtg-all.json"].decode("utf-8")
+            )
+            self.assertIn("expanded-box", saved["items"])
+
+    def test_lambda_handler_passes_suppress_notifications(self) -> None:
+        fake_result = {
+            "run_at": "2026-12-23T00:00:00Z",
+            "summary": {},
+            "alerts": {},
+            "targets": {},
+            "errors": [],
+            "notification": {"sent": False, "reason": "notifications_suppressed"},
+        }
+        with (
+            patch.dict(os.environ, {"STATE_BACKEND": "local"}, clear=False),
+            patch.object(handler, "run_monitor", return_value=fake_result) as mock_run,
+            patch.object(sys, "stdout", io.StringIO()),
+        ):
+            res = handler.lambda_handler({"suppress_notifications": True}, None)
+        self.assertEqual(res, fake_result)
+        self.assertTrue(mock_run.call_args.kwargs["suppress_notifications"])
+
 
 if __name__ == "__main__":
     unittest.main()

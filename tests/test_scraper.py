@@ -204,6 +204,11 @@ class ScraperTests(unittest.TestCase):
         self.assertIn(".price__sale .price-item--sale", scraper._LAYTONGAMING_JS)
         self.assertIn("price--on-sale", scraper._LAYTONGAMING_JS)
 
+    def test_shopify_js_paginates_full_products_json(self) -> None:
+        for script in (scraper._HOBBIESVILLE_JS, scraper._LAYTONGAMING_JS):
+            self.assertIn("products.json?limit=250&page=", script)
+            self.assertIn("max_pages", script)
+
     def test_failure_emits_structured_scrape_diag_log(self) -> None:
         browser = _FakeBrowser()
         cfg = {

@@ -63,135 +63,148 @@ _DIAG_JS = """
 
 _HOBBIESVILLE_JS = """
 async (cfg) => {
-  const limit = Number(cfg.limit || 30);
-  const seoSelector =
-    cfg.seo_link_selector ||
-    ".shopify-collection-seo-results__list a.shopify-collection-seo-results__link";
+  const maxPages = Math.max(1, Number(cfg.max_pages || 40));
+  const limit = Number(cfg.limit || 0);
+  const currencyPrefix = String(cfg.currency_prefix || "CA$");
   const pathMatch = window.location.pathname.match(/\\/collections\\/([^/?#]+)/i);
   if (!pathMatch) {
     throw new Error("Could not parse collection handle from " + window.location.pathname);
   }
   const collectionHandle = pathMatch[1];
 
-  const parseSeoItems = (doc) =>
-    Array.from(doc.querySelectorAll(seoSelector))
-      .map((a) => {
-        const href = (a.getAttribute("href") || "").trim();
-        const m = href.match(/\\/products\\/([^/?#]+)/i);
-        return {
-          handle: m ? decodeURIComponent(m[1]).toLowerCase() : "",
-          url: href,
-          title: (a.textContent || "").replace(/\\s+/g, " ").trim(),
-        };
-      })
-      .filter((x) => x.handle);
-
-  const ordered = [];
   const seen = new Set();
-  const maxPages = Math.max(1, Math.ceil(limit / 16));
-  const currentSort = new URLSearchParams(window.location.search).get("sort_by");
-
-  for (let pageNum = 1; pageNum <= maxPages && ordered.length < limit; pageNum++) {
-    let doc;
-    if (pageNum === 1 && currentSort === "created-descending") {
-      doc = document;
-    } else {
-      const sortUrl = `/collections/${collectionHandle}?sort_by=created-descending&page=${pageNum}`;
-      const resp = await fetch(sortUrl, { credentials: "same-origin" });
-      if (!resp.ok) {
-        throw new Error(`Shopify collection HTML ${sortUrl} returned HTTP ${resp.status}`);
-      }
-      const html = await resp.text();
-      doc = new DOMParser().parseFromString(html, "text/html");
+  const products = [];
+  for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+    const url = `/collections/${collectionHandle}/products.json?limit=250&page=${pageNum}`;
+    const resp = await fetch(url, { credentials: "same-origin" });
+    if (!resp.ok) {
+      throw new Error(`Shopify products.json ${url} returned HTTP ${resp.status}`);
     }
-
-    const items = parseSeoItems(doc);
-    if (items.length === 0) break;
-    for (const item of items) {
-      if (!seen.has(item.handle)) {
-        seen.add(item.handle);
-        ordered.push(item);
-        if (ordered.length >= limit) break;
-      }
+    const pjData = await resp.json();
+    const batch = Array.isArray(pjData.products) ? pjData.products : [];
+    if (batch.length === 0) break;
+    for (const p of batch) {
+      const handle = String((p && p.handle) || "").trim().toLowerCase();
+      if (!handle || seen.has(handle)) continue;
+      seen.add(handle);
+      products.push(p);
     }
-    if (items.length < 16) break;
+    if (batch.length < 250) break;
   }
 
-  const pjResp = await fetch(`/collections/${collectionHandle}/products.json?limit=250&page=1`, {
-    credentials: "same-origin",
-  });
-  if (!pjResp.ok) {
-    throw new Error(`Shopify products.json returned HTTP ${pjResp.status}`);
-  }
-  const pjData = await pjResp.json();
-  const products = Array.isArray(pjData.products) ? pjData.products : [];
-  const byHandle = new Map(
-    products.map((p) => [String(p.handle || "").toLowerCase(), p])
+  products.sort(
+    (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
   );
+  const selected = limit > 0 ? products.slice(0, limit) : products;
 
-  if (ordered.length === 0 && products.length > 0) {
-    const sorted = [...products].sort(
-      (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
-    );
-    for (const p of sorted.slice(0, limit)) {
-      const h = String(p.handle || "").toLowerCase();
-      if (h && !seen.has(h)) {
-        seen.add(h);
-        ordered.push({
-          handle: h,
-          url: `/collections/${collectionHandle}/products/${p.handle}`,
-          title: String(p.title || "").trim(),
-        });
-      }
-    }
-  }
-
-  const formatMoney = (rawPrice, inCents = false) => {
-    if (rawPrice === null || rawPrice === undefined || rawPrice === "") return "";
-    const num = Number(rawPrice);
-    if (!Number.isFinite(num)) return String(rawPrice);
-    const dollars = inCents ? num / 100 : num;
-    return `CA$${dollars.toFixed(2)}`;
+  const formatVariantPrice = (variants) => {
+    const availableVariants = variants.filter((v) => v && v.available === true);
+    const pool = availableVariants.length > 0 ? availableVariants : variants;
+    const nums = pool
+      .map((v) => {
+        if (!v || v.price === null || v.price === undefined || v.price === "") return NaN;
+        return Number(v.price);
+      })
+      .filter((n) => Number.isFinite(n));
+    if (nums.length === 0) return "";
+    const min = Math.min(...nums);
+    const max = Math.max(...nums);
+    const formatted = `${currencyPrefix}${min.toFixed(2)}`;
+    return max > min ? `from ${formatted}` : formatted;
   };
 
-  const results = [];
-  for (const entry of ordered) {
-    let p = byHandle.get(entry.handle);
-    let fromJsEndpoint = false;
-    if (!p) {
-      const jsResp = await fetch(`/products/${encodeURIComponent(entry.handle)}.js`, {
-        credentials: "same-origin",
-      });
-      if (jsResp.ok) {
-        p = await jsResp.json();
-        fromJsEndpoint = true;
-      }
-    }
-    if (!p) continue;
-
+  return selected.map((p) => {
     const variants = Array.isArray(p.variants) ? p.variants : [];
-    const isAvailable =
-      fromJsEndpoint && typeof p.available === "boolean"
-        ? p.available
-        : variants.some((v) => v && v.available === true);
-
-    const chosenVariant = variants.find((v) => v && v.available === true) || variants[0] || null;
-    const rawPrice = chosenVariant ? chosenVariant.price : p.price;
-    const price = formatMoney(rawPrice, fromJsEndpoint);
-
-    results.push({
-      title: String(p.title || entry.title || entry.handle).replace(/\\s+/g, " ").trim(),
-      url: entry.url || `/collections/${collectionHandle}/products/${entry.handle}`,
-      price,
+    const isAvailable = variants.some((v) => v && v.available === true);
+    return {
+      title: String(p.title || p.handle || "").replace(/\\s+/g, " ").trim(),
+      url: `/collections/${collectionHandle}/products/${p.handle}`,
+      price: formatVariantPrice(variants),
       availability: isAvailable ? "In Stock" : "Sold Out",
-    });
-  }
-  return results;
+    };
+  });
 }
 """
 
 _LAYTONGAMING_JS = """
-(cfg) => {
+async (cfg) => {
+  const maxPages = Math.max(1, Number(cfg.max_pages || 40));
+  const limit = Number(cfg.limit || 0);
+  const currencyPrefix = String(cfg.currency_prefix || "$");
+  const pathMatch = (window.location.pathname || "").match(/\\/collections\\/([^/?#]+)/i);
+
+  const formatVariantPrice = (variants) => {
+    const availableVariants = variants.filter((v) => v && v.available === true);
+    const pool = availableVariants.length > 0 ? availableVariants : variants;
+    const nums = pool
+      .map((v) => {
+        if (!v || v.price === null || v.price === undefined || v.price === "") return NaN;
+        return Number(v.price);
+      })
+      .filter((n) => Number.isFinite(n));
+    if (nums.length === 0) return "";
+    const min = Math.min(...nums);
+    const max = Math.max(...nums);
+    const formatted = `${currencyPrefix}${min.toFixed(2)}`;
+    return max > min ? `from ${formatted}` : formatted;
+  };
+
+  if (pathMatch && typeof fetch === "function") {
+    const collectionHandle = pathMatch[1];
+    const seen = new Set();
+    const products = [];
+    let page1Available = false;
+
+    for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+      const url = `/collections/${collectionHandle}/products.json?limit=250&page=${pageNum}`;
+      let resp;
+      try {
+        resp = await fetch(url, { credentials: "same-origin" });
+      } catch (err) {
+        if (pageNum > 1) {
+          throw err;
+        }
+        break;
+      }
+      if (!resp || !resp.ok) {
+        if (pageNum > 1) {
+          throw new Error(`Shopify products.json ${url} returned HTTP ${resp ? resp.status : "error"}`);
+        }
+        break;
+      }
+      const pjData = await resp.json();
+      const batch = Array.isArray(pjData.products) ? pjData.products : [];
+      if (pageNum === 1 && batch.length > 0) {
+        page1Available = true;
+      }
+      if (batch.length === 0) break;
+      for (const p of batch) {
+        const handle = String((p && p.handle) || "").trim().toLowerCase();
+        if (!handle || seen.has(handle)) continue;
+        seen.add(handle);
+        products.push(p);
+      }
+      if (batch.length < 250) break;
+    }
+
+    if (page1Available && products.length > 0) {
+      products.sort(
+        (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+      );
+      const selected = limit > 0 ? products.slice(0, limit) : products;
+      return selected.map((p) => {
+        const variants = Array.isArray(p.variants) ? p.variants : [];
+        const isAvailable = variants.some((v) => v && v.available === true);
+        return {
+          title: String(p.title || p.handle || "").replace(/\\s+/g, " ").trim(),
+          url: `/collections/${collectionHandle}/products/${p.handle}`,
+          price: formatVariantPrice(variants),
+          availability: isAvailable ? "In Stock" : "Sold Out",
+        };
+      });
+    }
+  }
+
   const itemSelector =
     cfg.item_selector || "#Collection ul.grid--view-items > li.grid__item--collection-template";
   const linkSelector = cfg.link_selector || "a.grid-view-item__link";
@@ -245,7 +258,7 @@ _LAYTONGAMING_JS = """
 
 
 def extract_hobbiesville(page: Any, site_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Extract newest Hobbiesville items via first-party Shopify HTML + products.json."""
+    """Extract the full Hobbiesville collection via paginated Shopify products.json."""
     items = page.evaluate(_HOBBIESVILLE_JS, site_cfg)
     return list(items) if isinstance(items, list) else []
 

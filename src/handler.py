@@ -252,6 +252,7 @@ def run_monitor(
     scrape_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     notify_fn: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
     dry_run: bool = False,
+    suppress_notifications: bool = False,
     sites: Optional[List[str]] = None,
     target_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
@@ -279,6 +280,8 @@ def run_monitor(
         notification: Dict[str, Any] = {"sent": False, "reason": "no_actionable_alerts"}
     elif dry_run:
         notification = {"sent": False, "reason": "dry_run", "payload_preview": payload}
+    elif suppress_notifications:
+        notification = {"sent": False, "reason": "notifications_suppressed"}
     elif not webhook_url:
         notification = {"sent": False, "reason": "missing_webhook_url"}
     else:
@@ -360,6 +363,9 @@ def lambda_handler(event: Optional[Dict[str, Any]], context: Any) -> Dict[str, A
     webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     config_path = Path(os.environ.get("CONFIG_PATH", str(DEFAULT_CONFIG_PATH)))
     dry_run = _parse_bool(event.get("dry_run", os.environ.get("DRY_RUN", "false")))
+    suppress_notifications = _parse_bool(
+        event.get("suppress_notifications", os.environ.get("SUPPRESS_NOTIFICATIONS", "false"))
+    )
     sites = _parse_csv_list(event.get("sites", os.environ.get("ENABLED_SITES", "")))
     target_ids = _parse_csv_list(event.get("targets", os.environ.get("ENABLED_TARGETS", "")))
 
@@ -374,6 +380,7 @@ def lambda_handler(event: Optional[Dict[str, Any]], context: Any) -> Dict[str, A
         state_store=state_store,
         webhook_url=webhook_url,
         dry_run=dry_run,
+        suppress_notifications=suppress_notifications,
         sites=sites,
         target_ids=target_ids,
     )
@@ -435,6 +442,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Scrape and diff without writing state or sending Discord alerts.",
     )
     parser.add_argument(
+        "--suppress-notifications",
+        action="store_true",
+        default=_parse_bool(os.environ.get("SUPPRESS_NOTIFICATIONS", "false")),
+        help="Write updated state without sending Discord alerts (useful for silent baseline expansion).",
+    )
+    parser.add_argument(
         "--status",
         action="store_true",
         help="Print current baseline/health status without scraping.",
@@ -477,6 +490,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             state_store=state_store,
             webhook_url=args.webhook_url.strip(),
             dry_run=args.dry_run,
+            suppress_notifications=args.suppress_notifications,
             sites=sites,
             target_ids=target_ids,
         )

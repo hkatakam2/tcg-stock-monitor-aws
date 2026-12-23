@@ -5,12 +5,14 @@
   "sites": {
     "hobbiesville": {
       "base_url": "https://www.hobbiesville.com",
-      "seo_link_selector": ".shopify-collection-seo-results__list a.shopify-collection-seo-results__link",
-      "limit": 30,
-      "notes": "Extracts newest items directly from first-party Shopify HTML (?sort_by=created-descending) and /collections/<handle>/products.json (with /products/<handle>.js fallback), avoiding third-party storepass.co."
+      "max_pages": 40,
+      "currency_prefix": "CA$",
+      "notes": "Paginates all pages of first-party Shopify /collections/<handle>/products.json?limit=250&page=N for full-catalog tracking, avoiding third-party storepass.co."
     },
     "laytongaming": {
       "base_url": "https://laytongaming.com",
+      "max_pages": 40,
+      "currency_prefix": "$",
       "confirm_sort_selector": "select#SortBy",
       "confirm_sort_value": "created-descending",
       "count_selector": ".filters-toolbar__product-count",
@@ -18,7 +20,8 @@
       "link_selector": "a.grid-view-item__link",
       "title_selector": ".grid-view-item__title",
       "price_selector": "dl.price",
-      "sold_out_rule": "Sold Out if dl.price.price--sold-out or visible .price__badge--sold-out else In Stock"
+      "sold_out_rule": "Sold Out if dl.price.price--sold-out or visible .price__badge--sold-out else In Stock",
+      "notes": "Paginates all pages of first-party Shopify /collections/<handle>/products.json?limit=250&page=N for full-catalog tracking, falling back to DOM grid extraction if page 1 products.json is unavailable."
     }
   },
   "targets": [
