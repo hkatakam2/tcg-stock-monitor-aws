@@ -11,11 +11,11 @@ EventBridge Scheduler (rate(1 hour))
 AWS Lambda (ARM64 Docker image: Playwright + Chromium)
         │  1. Downloads baselines/*.json & run_health.json from S3 to /tmp
         │  2. Scrapes all 5 targets in headless Chromium (with retry & isolation)
-        │     • Hobbiesville: first-party Shopify HTML + /products.json (avoids storepass.co 403)
-        │     • Layton Gaming: Shopify collection grid
+        │     • Hobbiesville: full-catalog Shopify /products.json pagination (avoids storepass.co 403)
+        │     • Layton Gaming: full-catalog Shopify /products.json pagination (DOM grid fallback)
         │  3. Runs pure stdlib monitor.batch_diff(..., allow_init=True)
         │  4. Uploads updated baselines & run_health.json back to S3
-        │  5. Sends deduplicated alerts to Discord webhook
+        │  5. Logs exact alerts & per-target stats to CloudWatch; sends deduplicated Discord alerts
         ▼
   ┌───────────┬───────────────┐
   ▼           ▼               ▼
@@ -36,7 +36,7 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
 | :--- | :--- |
 | `targets.json` | Monitored collections and site extraction rules |
 | `src/monitor.py` | Pure Python stdlib diff & health engine (zero network calls) |
-| `src/scraper.py` | Headless Playwright/Chromium scraper (first-party Shopify for Hobbiesville + Layton Gaming grid) |
+| `src/scraper.py` | Headless Playwright/Chromium scraper (full-catalog Shopify `products.json` pagination + Layton Gaming DOM fallback) |
 | `src/notifier.py` | Deduplicated Discord webhook builder & sender (stdlib `urllib`) |
 | `src/handler.py` | AWS Lambda entrypoint (`STATE_BACKEND=s3`) + optional local dev CLI (`STATE_BACKEND=local`) |
 | `Dockerfile` | `mcr.microsoft.com/playwright/python:v1.52.0-noble` + `awslambdaric` + `boto3` |
@@ -68,6 +68,16 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
      --region us-east-1 \
      --function-name tcg-stock-monitor \
      --payload '{"dry_run": true}' \
+     --cli-binary-format raw-in-base64-out \
+     /tmp/lambda-out.json && cat /tmp/lambda-out.json
+   ```
+
+   **Silent baseline resync** (updates S3 baselines without sending Discord alerts, useful when expanding or adding collections):
+   ```bash
+   aws lambda invoke \
+     --region us-east-1 \
+     --function-name tcg-stock-monitor \
+     --payload '{"suppress_notifications": true}' \
      --cli-binary-format raw-in-base64-out \
      /tmp/lambda-out.json && cat /tmp/lambda-out.json
    ```
