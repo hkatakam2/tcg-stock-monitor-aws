@@ -1,11 +1,15 @@
 """Headless Playwright scraper for TCG stock targets."""
 from __future__ import annotations
 
+import argparse
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional
 
@@ -34,6 +38,8 @@ CHROMIUM_LAUNCH_ARGS = [
 
 DEFAULT_VIEWPORT = {"width": 1440, "height": 900}
 DEFAULT_TIMEOUT_MS = 30_000
+DEFAULT_FETCH_TIMEOUT_MS = 20_000
+DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 60
 
 
 _DIAG_JS = """
@@ -72,11 +78,22 @@ async (cfg) => {
   }
   const collectionHandle = pathMatch[1];
 
+  const fetchTimeoutMs = Math.max(1000, Number(cfg.fetch_timeout_ms || 20000));
+  const fetchWithTimeout = async (url, timeoutMs = fetchTimeoutMs) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { credentials: "same-origin", signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   const seen = new Set();
   const products = [];
   for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
     const url = `/collections/${collectionHandle}/products.json?limit=250&page=${pageNum}`;
-    const resp = await fetch(url, { credentials: "same-origin" });
+    const resp = await fetchWithTimeout(url);
     if (!resp.ok) {
       throw new Error(`Shopify products.json ${url} returned HTTP ${resp.status}`);
     }
@@ -278,6 +295,17 @@ async (cfg) => {
   };
 
   if (pathMatch && typeof fetch === "function") {
+    const fetchTimeoutMs = Math.max(1000, Number(cfg.fetch_timeout_ms || 20000));
+    const fetchWithTimeout = async (url, timeoutMs = fetchTimeoutMs) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { credentials: "same-origin", signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
     const collectionHandle = pathMatch[1];
     const seen = new Set();
     const products = [];
@@ -287,7 +315,7 @@ async (cfg) => {
       const url = `/collections/${collectionHandle}/products.json?limit=250&page=${pageNum}`;
       let resp;
       try {
-        resp = await fetch(url, { credentials: "same-origin" });
+        resp = await fetchWithTimeout(url);
       } catch (err) {
         if (pageNum > 1) {
           throw err;
@@ -549,16 +577,22 @@ def _launch_chromium(
     args = _chromium_launch_args(platform=plat, env=environ)
     executable_path = str(environ.get("CHROME_EXECUTABLE_PATH", "")).strip()
     if executable_path:
-        return chromium.launch(headless=headless, args=args, executable_path=executable_path)
+        return chromium.launch(
+            headless=headless,
+            args=args,
+            executable_path=executable_path,
+            timeout=DEFAULT_TIMEOUT_MS,
+        )
 
     try:
-        return chromium.launch(headless=headless, args=args)
+        return chromium.launch(headless=headless, args=args, timeout=DEFAULT_TIMEOUT_MS)
     except Exception as exc:
         if plat == "darwin" and "Executable doesn't exist" in str(exc) and mac_chrome_path.exists():
             return chromium.launch(
                 headless=headless,
                 args=args,
                 executable_path=str(mac_chrome_path),
+                timeout=DEFAULT_TIMEOUT_MS,
             )
         raise
 
@@ -697,19 +731,145 @@ def _scrape_single_target(
     return {"ok": False, "error": f"{last_error} (after {attempts} attempt(s))"}
 
 
+def _run_target_attempt_subprocess(
+    target_cfg: Dict[str, Any],
+    site_cfg: Dict[str, Any],
+    timeout_seconds: float,
+    python_bin: Optional[str] = None,
+    worker_args: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Run one scrape attempt in an isolated child process killed if it exceeds timeout_seconds."""
+    tmp = tempfile.NamedTemporaryFile(prefix="tcg-scrape-", suffix=".json", delete=False)
+    result_path = tmp.name
+    tmp.close()
+
+    cmd = [python_bin or sys.executable]
+    if worker_args is not None:
+        cmd.extend(worker_args)
+    else:
+        cmd.extend(["-m", "src.scraper", "--single-target-worker", "--result-file", result_path])
+
+    payload = json.dumps({"target_cfg": target_cfg, "site_cfg": site_cfg}).encode("utf-8")
+    proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            start_new_session=True,
+        )
+        proc.communicate(input=payload, timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        return {"ok": False, "error": f"Target scrape timed out after {int(timeout_seconds)}s"}
+    except Exception as exc:
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        return {"ok": False, "error": f"Scraper worker error: {exc}"}
+    finally:
+        raw_result = ""
+        try:
+            if os.path.exists(result_path):
+                raw_result = Path(result_path).read_text(encoding="utf-8").strip()
+        except OSError:
+            raw_result = ""
+        try:
+            os.unlink(result_path)
+        except OSError:
+            pass
+
+    if raw_result:
+        try:
+            parsed = json.loads(raw_result)
+            if isinstance(parsed, dict) and "ok" in parsed:
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    rc = proc.returncode if proc is not None else -1
+    return {"ok": False, "error": f"Scraper worker failed (exit {rc})"}
+
+
+def _run_single_target_worker_cli(result_file: str) -> int:
+    """Internal subprocess worker that runs a single scrape attempt and writes JSON result."""
+    raw_input = sys.stdin.read()
+    data = json.loads(raw_input) if raw_input.strip() else {}
+    target_cfg = data.get("target_cfg") if isinstance(data, dict) else {}
+    site_cfg = data.get("site_cfg") if isinstance(data, dict) else {}
+    if not isinstance(target_cfg, dict) or not isinstance(site_cfg, dict):
+        result: Dict[str, Any] = {"ok": False, "error": "Invalid worker payload"}
+    else:
+        target_id = str(target_cfg.get("id") or "").strip()
+        site_id = str(target_cfg.get("site") or "").strip()
+        extractor = SITE_EXTRACTORS.get(site_id)
+        if extractor is None:
+            result = {"ok": False, "error": f"Unknown site extractor: {site_id!r}"}
+        else:
+            effective_site_cfg = dict(site_cfg)
+            effective_site_cfg.setdefault("fetch_timeout_ms", DEFAULT_FETCH_TIMEOUT_MS)
+            try:
+                with _default_browser_launcher() as browser:
+                    context = browser.new_context(
+                        user_agent=_default_user_agent(),
+                        viewport=DEFAULT_VIEWPORT,
+                    )
+                    if hasattr(context, "set_default_timeout"):
+                        context.set_default_timeout(DEFAULT_TIMEOUT_MS)
+                    try:
+                        result = _scrape_single_target(
+                            context=context,
+                            target_cfg=target_cfg,
+                            site_cfg=effective_site_cfg,
+                            extractor=extractor,
+                            max_retries=0,
+                            retry_wait_seconds=0,
+                            target_id=target_id,
+                        )
+                    finally:
+                        try:
+                            context.close()
+                        except Exception:
+                            pass
+            except Exception as exc:
+                result = {"ok": False, "error": f"Browser failure: {exc}"}
+
+    out_path = Path(result_file)
+    out_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    return 0
+
+
 def scrape_all_targets(
     config: Dict[str, Any],
     browser_launcher: Optional[Callable[[], Any]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     extractors: Optional[Dict[str, Callable[[Any, Dict[str, Any]], List[Dict[str, Any]]]]] = None,
+    attempt_runner: Optional[Callable[[Dict[str, Any], Dict[str, Any], float], Dict[str, Any]]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Scrape every configured target with retries and per-target error isolation."""
     sites_cfg: Dict[str, Any] = config.get("sites") or {}
     targets: List[Dict[str, Any]] = config.get("targets") or []
-    max_retries = int(config.get("max_retries", 1))
+    max_retries = max(0, int(config.get("max_retries", 1)))
     retry_wait_seconds = float(config.get("retry_wait_seconds", 10))
+    attempt_timeout_seconds = float(
+        config.get("target_attempt_timeout_seconds", DEFAULT_ATTEMPT_TIMEOUT_SECONDS)
+    )
     extractor_map = extractors if extractors is not None else SITE_EXTRACTORS
+    use_in_process = (browser_launcher is not None or extractors is not None) and attempt_runner is None
     launcher = browser_launcher if browser_launcher is not None else _default_browser_launcher
+    active_runner = attempt_runner if attempt_runner is not None else _run_target_attempt_subprocess
 
     results: Dict[str, Dict[str, Any]] = {}
 
@@ -725,35 +885,53 @@ def scrape_all_targets(
                 "error": f"Unknown site extractor: {site_id!r}",
             }
             continue
-        site_cfg = sites_cfg.get(site_id) or {}
+        site_cfg = dict(sites_cfg.get(site_id) or {})
+        site_cfg.setdefault("fetch_timeout_ms", DEFAULT_FETCH_TIMEOUT_MS)
 
-        # Fresh browser per target so a Chromium crash on one site can never
-        # take down the remaining targets.
         started = time.monotonic()
-        try:
-            with launcher() as browser:
-                context = browser.new_context(
-                    user_agent=_default_user_agent(),
-                    viewport=DEFAULT_VIEWPORT,
-                )
-                try:
-                    result = _scrape_single_target(
-                        context=context,
-                        target_cfg=target_cfg,
-                        site_cfg=site_cfg,
-                        extractor=extractor,
-                        max_retries=max_retries,
-                        retry_wait_seconds=retry_wait_seconds,
-                        sleep_fn=sleep_fn,
-                        target_id=target_id,
+        if use_in_process:
+            # Fresh browser per target so a Chromium crash on one site can never
+            # take down the remaining targets.
+            try:
+                with launcher() as browser:
+                    context = browser.new_context(
+                        user_agent=_default_user_agent(),
+                        viewport=DEFAULT_VIEWPORT,
                     )
-                finally:
+                    if hasattr(context, "set_default_timeout"):
+                        context.set_default_timeout(DEFAULT_TIMEOUT_MS)
                     try:
-                        context.close()
-                    except Exception:
-                        pass
-        except Exception as exc:
-            result = {"ok": False, "error": f"Browser failure: {exc}"}
+                        result = _scrape_single_target(
+                            context=context,
+                            target_cfg=target_cfg,
+                            site_cfg=site_cfg,
+                            extractor=extractor,
+                            max_retries=max_retries,
+                            retry_wait_seconds=retry_wait_seconds,
+                            sleep_fn=sleep_fn,
+                            target_id=target_id,
+                        )
+                    finally:
+                        try:
+                            context.close()
+                        except Exception:
+                            pass
+            except Exception as exc:
+                result = {"ok": False, "error": f"Browser failure: {exc}"}
+        else:
+            attempts = max_retries + 1
+            last_error = "Unknown scrape error"
+            result = {"ok": False, "error": last_error}
+            for attempt in range(attempts):
+                attempt_res = active_runner(target_cfg, site_cfg, attempt_timeout_seconds)
+                if attempt_res.get("ok"):
+                    result = attempt_res
+                    break
+                last_error = str(attempt_res.get("error") or "Unknown scrape error")
+                if attempt < attempts - 1 and retry_wait_seconds > 0:
+                    sleep_fn(retry_wait_seconds)
+            else:
+                result = {"ok": False, "error": f"{last_error} (after {attempts} attempt(s))"}
 
         results[target_id] = result
         elapsed = time.monotonic() - started
@@ -765,3 +943,20 @@ def scrape_all_targets(
             print(f"[scrape] {target_id}: FAILED in {elapsed:.1f}s: {str(result.get('error'))[:300]}")
 
     return {"targets": results}
+
+
+def _main() -> int:
+    parser = argparse.ArgumentParser(description="Internal single-target Playwright scraper worker.")
+    parser.add_argument("--single-target-worker", action="store_true")
+    parser.add_argument("--result-file", default="")
+    args = parser.parse_args()
+    if args.single_target_worker:
+        if not args.result_file:
+            raise SystemExit("--result-file is required with --single-target-worker")
+        return _run_single_target_worker_cli(args.result_file)
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

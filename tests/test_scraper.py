@@ -304,6 +304,52 @@ class ScraperTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0]["executable_path"], "/usr/bin/custom-chrome")
 
+    def test_shopify_js_uses_abort_controller_fetch_timeout(self) -> None:
+        for script in (scraper._HOBBIESVILLE_JS, scraper._LAYTONGAMING_JS):
+            self.assertIn("AbortController", script)
+            self.assertIn("fetchWithTimeout", script)
+
+    def test_run_target_attempt_subprocess_kills_hanging_worker(self) -> None:
+        res = scraper._run_target_attempt_subprocess(
+            {"id": "hang", "site": "hobbiesville", "url": "https://example.com"},
+            {},
+            timeout_seconds=0.3,
+            worker_args=["-c", "import time; time.sleep(30)"],
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("timed out", res["error"])
+
+    def test_scrape_all_targets_with_attempt_runner_retries_timeouts(self) -> None:
+        calls: Dict[str, int] = {"recover": 0, "fail": 0}
+        sleeps: List[float] = []
+
+        def fake_runner(target_cfg: Dict[str, Any], site_cfg: Dict[str, Any], timeout_s: float) -> Dict[str, Any]:
+            tid = target_cfg["id"]
+            calls[tid] += 1
+            self.assertEqual(site_cfg["fetch_timeout_ms"], scraper.DEFAULT_FETCH_TIMEOUT_MS)
+            self.assertEqual(timeout_s, scraper.DEFAULT_ATTEMPT_TIMEOUT_SECONDS)
+            if tid == "recover" and calls[tid] == 2:
+                return {"ok": True, "items": [{"title": "Recovered Box", "url": "/products/box"}]}
+            return {"ok": False, "error": "Target scrape timed out after 60s"}
+
+        cfg = {
+            "max_retries": 1,
+            "retry_wait_seconds": 3,
+            "sites": {"hobbiesville": {}},
+            "targets": [
+                {"id": "recover", "site": "hobbiesville", "url": "https://example.com/r"},
+                {"id": "fail", "site": "hobbiesville", "url": "https://example.com/f"},
+            ],
+        }
+        res = scraper.scrape_all_targets(cfg, sleep_fn=sleeps.append, attempt_runner=fake_runner)
+        self.assertTrue(res["targets"]["recover"]["ok"])
+        self.assertEqual(calls["recover"], 2)
+        self.assertFalse(res["targets"]["fail"]["ok"])
+        self.assertIn("timed out", res["targets"]["fail"]["error"])
+        self.assertIn("(after 2 attempt(s))", res["targets"]["fail"]["error"])
+        self.assertEqual(calls["fail"], 2)
+        self.assertEqual(sleeps, [3, 3])
+
 
 if __name__ == "__main__":
     unittest.main()
