@@ -199,6 +199,11 @@ class ScraperTests(unittest.TestCase):
         )
         self.assertEqual(len(items), 1)
 
+    def test_laytongaming_js_targets_clean_price_elements(self) -> None:
+        self.assertIn(".price__regular .price-item--regular", scraper._LAYTONGAMING_JS)
+        self.assertIn(".price__sale .price-item--sale", scraper._LAYTONGAMING_JS)
+        self.assertIn("price--on-sale", scraper._LAYTONGAMING_JS)
+
     def test_failure_emits_structured_scrape_diag_log(self) -> None:
         browser = _FakeBrowser()
         cfg = {

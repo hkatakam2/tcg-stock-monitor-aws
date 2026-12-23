@@ -104,6 +104,8 @@ class HandlerTests(unittest.TestCase):
                 notify_fn=fake_notify,
             )
             self.assertEqual(res1["summary"]["initialized"], 1)
+            self.assertTrue(res1["targets"]["mtg_all"]["initialized"])
+            self.assertEqual(res1["alerts"], {"restocks": [], "new_in_stock": [], "new_other": []})
             self.assertEqual(res1["notification"]["sent"], False)
             self.assertEqual(sent_notifications, [])
             self.assertIn("test-bucket/prod/baselines/hobbiesville-mtg-all.json", s3.objects)
@@ -133,6 +135,10 @@ class HandlerTests(unittest.TestCase):
                 notify_fn=fake_notify,
             )
             self.assertEqual(res2["summary"]["restock_count"], 1)
+            self.assertEqual(len(res2["alerts"]["restocks"]), 1)
+            self.assertEqual(res2["alerts"]["restocks"][0]["title"], "Booster Box")
+            self.assertEqual(res2["alerts"]["restocks"][0]["price"], "$125.00")
+            self.assertEqual(res2["targets"]["mtg_all"]["restock_count"], 1)
             self.assertTrue(res2["notification"]["sent"])
             self.assertEqual(len(sent_notifications), 1)
             self.assertEqual(
@@ -171,6 +177,8 @@ class HandlerTests(unittest.TestCase):
                 dry_run=True,
             )
             self.assertEqual(res3["summary"]["new_in_stock_count"], 1)
+            self.assertEqual(len(res3["alerts"]["new_in_stock"]), 1)
+            self.assertEqual(res3["alerts"]["new_in_stock"][0]["title"], "Brand New Box")
             self.assertEqual(res3["state_uploaded"], [])
             self.assertEqual(res3["notification"]["reason"], "dry_run")
             self.assertEqual(s3.objects, before_objects)

@@ -214,7 +214,19 @@ _LAYTONGAMING_JS = """
     const title = titleEl ? (titleEl.textContent || "").replace(/\\s+/g, " ").trim() : "";
 
     const priceEl = item.querySelector(priceSelector);
-    const price = priceEl ? (priceEl.textContent || "").replace(/\\s+/g, " ").trim() : "";
+    let price = "";
+    if (priceEl) {
+      const isOnSale = priceEl.classList.contains("price--on-sale");
+      const priceValueEl = isOnSale
+        ? (priceEl.querySelector(".price__sale .price-item--sale")
+            || priceEl.querySelector(".price-item--sale")
+            || priceEl.querySelector(".price__regular .price-item--regular"))
+        : (priceEl.querySelector(".price__regular .price-item--regular")
+            || priceEl.querySelector(".price-item--regular")
+            || priceEl.querySelector(".price__sale .price-item--sale"));
+      const rawPriceText = priceValueEl ? priceValueEl.textContent : priceEl.textContent;
+      price = (rawPriceText || "").replace(/\\s+/g, " ").trim();
+    }
 
     const soldOutBadge = item.querySelector(".price__badge--sold-out");
     const isSoldOut =

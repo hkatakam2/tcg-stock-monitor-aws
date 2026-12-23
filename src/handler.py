@@ -289,6 +289,8 @@ def run_monitor(
         "dry_run": dry_run,
         "state_backend": state_store.describe() if hasattr(state_store, "describe") else "",
         "summary": diff_result["summary"],
+        "alerts": diff_result["alerts"],
+        "targets": diff_result["targets"],
         "errors": diff_result["errors"],
         "state_downloaded": downloaded,
         "state_uploaded": uploaded,
