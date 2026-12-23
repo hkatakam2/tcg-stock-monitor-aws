@@ -142,8 +142,12 @@ class HandlerTests(unittest.TestCase):
             self.assertTrue(res2["notification"]["sent"])
             self.assertEqual(len(sent_notifications), 1)
             self.assertEqual(
-                sent_notifications[0]["payload"]["embeds"][0]["title"], "TCG Stock Alert"
+                sent_notifications[0]["payload"]["embeds"][0]["title"], "Booster Box"
             )
+            self.assertIn(
+                "RESTOCK", sent_notifications[0]["payload"]["embeds"][0]["author"]["name"]
+            )
+            self.assertIn("1 Restock", sent_notifications[0]["payload"]["content"])
 
             # 3. Dry run: does NOT upload to S3 or send Discord alert.
             before_objects = dict(s3.objects)
@@ -528,6 +532,7 @@ class HandlerTests(unittest.TestCase):
                 },
                 notify_fn=fake_notify,
                 suppress_notifications=True,
+                notify_on_no_change=True,
             )
             self.assertEqual(res["summary"]["new_in_stock_count"], 1)
             self.assertEqual(len(res["state_uploaded"]), 2)
@@ -540,6 +545,36 @@ class HandlerTests(unittest.TestCase):
                 s3.objects["test-bucket/prod/baselines/hobbiesville-mtg-all.json"].decode("utf-8")
             )
             self.assertIn("expanded-box", saved["items"])
+
+            # Quiet run with notify_on_no_change=True is also suppressed.
+            res_hb = handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/abc",
+                scrape_fn=lambda _: {
+                    "targets": {
+                        "mtg_all": {
+                            "ok": True,
+                            "items": [
+                                {
+                                    "title": "Old Box",
+                                    "url": "https://www.hobbiesville.com/products/old-box",
+                                    "price": "CA$100.00",
+                                    "availability": "Sold Out",
+                                }
+                            ],
+                        }
+                    }
+                },
+                notify_fn=fake_notify,
+                suppress_notifications=True,
+                notify_on_no_change=True,
+            )
+            self.assertEqual(
+                res_hb["notification"],
+                {"sent": False, "reason": "notifications_suppressed"},
+            )
+            self.assertEqual(sent_notifications, [])
 
     def test_lambda_handler_passes_suppress_notifications(self) -> None:
         fake_result = {
@@ -558,6 +593,256 @@ class HandlerTests(unittest.TestCase):
             res = handler.lambda_handler({"suppress_notifications": True}, None)
         self.assertEqual(res, fake_result)
         self.assertTrue(mock_run.call_args.kwargs["suppress_notifications"])
+
+    def test_single_and_two_channel_routing_with_heartbeat_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cfg_path = self._write_config(str(root / "cfg"))
+            store = handler.LocalStateStore(state_dir=root / "state")
+            sent: List[Dict[str, Any]] = []
+
+            def record_notify(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+                sent.append({"url": url, "payload": payload})
+                return {"sent": True, "status": 204}
+
+            quiet_scrape = {
+                "targets": {
+                    "mtg_all": {
+                        "ok": True,
+                        "items": [
+                            {
+                                "title": "Box A",
+                                "url": "https://www.hobbiesville.com/products/box-a",
+                                "price": "$100.00",
+                                "availability": "Sold Out",
+                            }
+                        ],
+                    }
+                }
+            }
+
+            # Single-channel mode with notify_on_no_change=True sends heartbeat to webhook_url.
+            res_hb = handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/main",
+                notify_on_no_change=True,
+                scrape_fn=lambda _: quiet_scrape,
+                notify_fn=record_notify,
+            )
+            self.assertTrue(res_hb["notification"]["sent"])
+            self.assertTrue(res_hb["notification"]["ops"]["sent"])
+            self.assertEqual(sent[-1]["url"], "https://discord.com/api/webhooks/1/main")
+            self.assertIn("Initialized", sent[-1]["payload"]["content"])
+
+            # Single-channel mode with notify_on_no_change=False stays quiet on no change.
+            sent.clear()
+            res_quiet = handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/main",
+                notify_on_no_change=False,
+                scrape_fn=lambda _: quiet_scrape,
+                notify_fn=record_notify,
+            )
+            self.assertFalse(res_quiet["notification"]["sent"])
+            self.assertEqual(sent, [])
+
+            # Two-channel mode: heartbeat & error go ONLY to ops_webhook_url.
+            res_ops_hb = handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/boss",
+                ops_webhook_url="https://discord.com/api/webhooks/2/ops",
+                notify_on_no_change=True,
+                scrape_fn=lambda _: quiet_scrape,
+                notify_fn=record_notify,
+            )
+            self.assertTrue(res_ops_hb["notification"]["sent"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["url"], "https://discord.com/api/webhooks/2/ops")
+            self.assertIn("TCG Monitor OK", sent[0]["payload"]["content"])
+
+            sent.clear()
+            error_scrape = {"targets": {"mtg_all": {"ok": False, "error": "Timeout"}}}
+            res_err = handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/boss",
+                ops_webhook_url="https://discord.com/api/webhooks/2/ops",
+                notify_on_no_change=True,
+                error_threshold=1,
+                scrape_fn=lambda _: error_scrape,
+                notify_fn=record_notify,
+            )
+            self.assertTrue(res_err["notification"]["sent"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["url"], "https://discord.com/api/webhooks/2/ops")
+            self.assertIn("Scraper Error", sent[0]["payload"]["embeds"][0]["title"])
+
+            # Boss webhook failure does not prevent ops webhook delivery.
+            sent.clear()
+            two_cfg_path = root / "cfg2" / "targets.json"
+            two_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            two_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "retry_wait_seconds": 0,
+                        "max_retries": 0,
+                        "health_file": "run_health.json",
+                        "sites": {
+                            "hobbiesville": {"base_url": "https://www.hobbiesville.com"},
+                            "laytongaming": {"base_url": "https://laytongaming.com"},
+                        },
+                        "targets": [
+                            {
+                                "id": "mtg_all",
+                                "site": "hobbiesville",
+                                "name": "HV MTG",
+                                "state_file": "baselines/hv.json",
+                                "url": "https://www.hobbiesville.com/collections/mtg",
+                            },
+                            {
+                                "id": "magic_online",
+                                "site": "laytongaming",
+                                "name": "LG Magic",
+                                "state_file": "baselines/lg.json",
+                                "url": "https://laytongaming.com/collections/magic-online",
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            two_store = handler.LocalStateStore(state_dir=root / "state2")
+            handler.run_monitor(
+                config_path=two_cfg_path,
+                state_store=two_store,
+                scrape_fn=lambda _: {
+                    "targets": {
+                        "mtg_all": {
+                            "ok": True,
+                            "items": [
+                                {
+                                    "title": "Box A",
+                                    "url": "https://www.hobbiesville.com/products/box-a",
+                                    "price": "$100.00",
+                                    "availability": "Sold Out",
+                                }
+                            ],
+                        },
+                        "magic_online": {
+                            "ok": True,
+                            "items": [
+                                {
+                                    "title": "Deck 1",
+                                    "url": "https://laytongaming.com/products/deck-1",
+                                    "price": "$50.00",
+                                    "availability": "Sold Out",
+                                }
+                            ],
+                        },
+                    }
+                },
+            )
+            stock_and_fail_scrape = {
+                "targets": {
+                    "mtg_all": {
+                        "ok": True,
+                        "items": [
+                            {
+                                "title": "Box A",
+                                "url": "https://www.hobbiesville.com/products/box-a",
+                                "price": "$100.00",
+                                "availability": "In Stock",
+                            }
+                        ],
+                    },
+                    "magic_online": {"ok": False, "error": "HTTP 503"},
+                }
+            }
+
+            def flaky_boss_notify(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+                if "boss" in url:
+                    raise RuntimeError("boss webhook down")
+                sent.append({"url": url, "payload": payload})
+                return {"sent": True, "status": 204}
+
+            res_isolated = handler.run_monitor(
+                config_path=two_cfg_path,
+                state_store=two_store,
+                webhook_url="https://discord.com/api/webhooks/1/boss",
+                ops_webhook_url="https://discord.com/api/webhooks/2/ops",
+                error_threshold=1,
+                scrape_fn=lambda _: stock_and_fail_scrape,
+                notify_fn=flaky_boss_notify,
+            )
+            self.assertFalse(res_isolated["notification"]["stock"]["sent"])
+            self.assertIn("boss webhook down", res_isolated["notification"]["stock"]["error"])
+            self.assertTrue(res_isolated["notification"]["ops"]["sent"])
+            self.assertTrue(res_isolated["notification"]["sent"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["url"], "https://discord.com/api/webhooks/2/ops")
+            self.assertIn("HTTP 503", sent[0]["payload"]["embeds"][0]["fields"][0]["value"])
+            self.assertEqual(res_isolated["summary"]["restock_count"], 1)
+
+    def test_lambda_sample_alert_and_crash_alert_and_cli_sample(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cfg_path = self._write_config(str(root / "cfg"))
+            sent: List[Dict[str, Any]] = []
+
+            def fake_send(url: str, payload: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:
+                sent.append({"url": url, "payload": payload})
+                return {"sent": True, "status": 204}
+
+            env = {
+                "CONFIG_PATH": str(cfg_path),
+                "DISCORD_WEBHOOK_URL": "https://discord.com/api/webhooks/1/boss",
+                "DISCORD_OPS_WEBHOOK_URL": "https://discord.com/api/webhooks/2/ops",
+                "STATE_BACKEND": "s3",
+                "STATE_BUCKET": "",
+            }
+            stdout = io.StringIO()
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(handler.notifier, "send_discord_webhook", side_effect=fake_send),
+                patch.object(handler.scraper, "scrape_all_targets") as scrape_mock,
+                patch.object(sys, "stdout", stdout),
+            ):
+                res = handler.lambda_handler({"sample_alert": "all"}, None)
+            scrape_mock.assert_not_called()
+            self.assertEqual(res["sample_alert"], "all")
+            self.assertTrue(res["notification"]["sent"])
+            self.assertEqual(len(sent), 3)
+            self.assertEqual(sent[0]["url"], "https://discord.com/api/webhooks/1/boss")
+            self.assertEqual(sent[1]["url"], "https://discord.com/api/webhooks/2/ops")
+            self.assertEqual(sent[2]["url"], "https://discord.com/api/webhooks/2/ops")
+
+            # Unhandled crash triggers best-effort crash notification to ops webhook and re-raises.
+            sent.clear()
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(handler.notifier, "send_discord_webhook", side_effect=fake_send),
+                patch.object(handler, "create_state_store", side_effect=RuntimeError("S3 boom")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    handler.lambda_handler({}, None)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["url"], "https://discord.com/api/webhooks/2/ops")
+            self.assertIn("Crashed", sent[0]["payload"]["content"])
+            self.assertIn("S3 boom", sent[0]["payload"]["embeds"][0]["description"])
+
+            # CLI --send-sample stock --dry-run prints preview without sending.
+            cli_out = io.StringIO()
+            with patch.object(sys, "stdout", cli_out):
+                rc = handler.main(["--config", str(cfg_path), "--send-sample", "stock", "--dry-run"])
+            self.assertEqual(rc, 0)
+            cli_payload = json.loads(cli_out.getvalue())
+            self.assertEqual(cli_payload["sample_alert"], "stock")
+            self.assertTrue(cli_payload["dry_run"])
+            self.assertEqual(cli_payload["notification"]["stock"]["reason"], "dry_run")
+            self.assertEqual(len(cli_payload["notification"]["stock"]["payload_preview"]), 1)
 
 
 if __name__ == "__main__":
