@@ -53,7 +53,13 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
    ```
    Fill in `discord_webhook_url` and (optionally) `budget_alert_email`.
 
-   Optional controls in `infra/terraform.tfvars`:
+   Discord notification controls in `infra/terraform.tfvars`:
+   - `discord_ops_webhook_url = ""` — optional separate webhook for scraper errors, crashes, and hourly heartbeats (when empty, everything goes to `discord_webhook_url`). Later, point `discord_webhook_url` at your boss's `#stock-alerts` channel (stock cards only) and `discord_ops_webhook_url` at your private `#monitor-ops` channel.
+   - `discord_notify_on_no_change = true` — sends a compact gray hourly heartbeat when a run completes with no stock changes (set `false` later for quiet boss mode).
+   - `discord_error_threshold = 1` — alert immediately on any target scraper failure (increase to `3` to ignore transient blips).
+   - `discord_error_repeat_interval = 6` — repeat reminder interval (hours) while a target keeps failing.
+
+   Optional schedule/target controls:
    - `schedule_enabled = false` — temporarily pause the EventBridge hourly schedule.
    - `enabled_sites` / `enabled_targets` — comma-separated filters for debugging (empty = all 5 targets).
 
@@ -62,7 +68,22 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
    ./scripts/deploy.sh
    ```
 
-3. **Run a dry-run invocation** (no S3 writes, no Discord spam):
+3. **Preview sample Discord alerts** (no scraping, no S3 writes):
+   ```bash
+   # Via AWS Lambda (uses the deployed webhook env vars):
+   aws lambda invoke \
+     --region us-east-1 \
+     --function-name tcg-stock-monitor \
+     --payload '{"sample_alert": "all"}' \
+     --cli-binary-format raw-in-base64-out \
+     /tmp/lambda-sample.json && cat /tmp/lambda-sample.json
+
+   # Or locally (replace with your webhook URL):
+   ./scripts/run_local.sh --send-sample all --webhook-url "https://discord.com/api/webhooks/..."
+   ```
+   Supported values: `stock`, `heartbeat`, `error`, or `all`.
+
+4. **Run a dry-run invocation** (no S3 writes, no Discord spam):
    ```bash
    aws lambda invoke \
      --region us-east-1 \
@@ -82,13 +103,13 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
      /tmp/lambda-out.json && cat /tmp/lambda-out.json
    ```
 
-4. **Inspect logs & state**:
+5. **Inspect logs & state**:
    ```bash
    aws logs tail /aws/lambda/tcg-stock-monitor --follow
    aws s3 ls s3://$(terraform -chdir=infra output -raw s3_bucket_name) --recursive
    ```
 
-5. **Tear down cleanly**:
+6. **Tear down cleanly**:
    ```bash
    terraform -chdir=infra destroy
    ```

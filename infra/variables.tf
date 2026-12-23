@@ -41,10 +41,35 @@ variable "enabled_targets" {
 }
 
 variable "discord_webhook_url" {
-  description = "Discord webhook URL for stock and persistent error alerts."
+  description = "Discord webhook URL for stock alerts (and errors/heartbeats if discord_ops_webhook_url is empty)."
   type        = string
   sensitive   = true
   default     = ""
+}
+
+variable "discord_ops_webhook_url" {
+  description = "Optional separate Discord webhook URL for scraper errors, crashes, and hourly heartbeats (falls back to discord_webhook_url when empty)."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "discord_notify_on_no_change" {
+  description = "Send an hourly Discord heartbeat when a run completes with no stock changes (set false for quiet boss-only stock alerts)."
+  type        = bool
+  default     = true
+}
+
+variable "discord_error_threshold" {
+  description = "Consecutive failures per target before sending an error alert (1 = alert immediately on any failure)."
+  type        = number
+  default     = 1
+}
+
+variable "discord_error_repeat_interval" {
+  description = "Repeat reminder interval (in runs/hours) while a target continues failing."
+  type        = number
+  default     = 6
 }
 
 variable "image_tag" {

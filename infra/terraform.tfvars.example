@@ -8,8 +8,21 @@ schedule_enabled    = true
 # enabled_sites   = ""
 # enabled_targets = ""
 
+# --- Phase 1 (testing on your phone) ---
 # Paste your Discord channel webhook URL here (keep infra/terraform.tfvars out of git).
-discord_webhook_url = ""
+# With discord_ops_webhook_url left empty, stock alerts, errors, crashes, and hourly
+# heartbeats all go to this single testing channel.
+discord_webhook_url           = ""
+discord_ops_webhook_url       = ""
+discord_notify_on_no_change   = true
+discord_error_threshold       = 1
+discord_error_repeat_interval = 6
+
+# --- Phase 2 (boss-ready split channels) ---
+# When ready to invite your boss, point discord_webhook_url to his #stock-alerts channel
+# (receives ONLY actionable restock/new in-stock cards), and point discord_ops_webhook_url
+# to your private #monitor-ops channel (receives errors, crashes, and optional heartbeats).
+# Set discord_notify_on_no_change = false to stop hourly "no changes" pings completely.
 
 # Optional: set an email address to enable a $5/month AWS Budget alert.
 monthly_budget_usd = 5

@@ -139,12 +139,16 @@ resource "aws_lambda_function" "monitor" {
 
   environment {
     variables = {
-      STATE_BACKEND       = "s3"
-      STATE_BUCKET        = aws_s3_bucket.state.bucket
-      DISCORD_WEBHOOK_URL = var.discord_webhook_url
-      CONFIG_PATH         = "/app/targets.json"
-      ENABLED_SITES       = var.enabled_sites
-      ENABLED_TARGETS     = var.enabled_targets
+      STATE_BACKEND                 = "s3"
+      STATE_BUCKET                  = aws_s3_bucket.state.bucket
+      DISCORD_WEBHOOK_URL           = var.discord_webhook_url
+      DISCORD_OPS_WEBHOOK_URL       = var.discord_ops_webhook_url
+      DISCORD_NOTIFY_ON_NO_CHANGE   = tostring(var.discord_notify_on_no_change)
+      DISCORD_ERROR_THRESHOLD       = tostring(var.discord_error_threshold)
+      DISCORD_ERROR_REPEAT_INTERVAL = tostring(var.discord_error_repeat_interval)
+      CONFIG_PATH                   = "/app/targets.json"
+      ENABLED_SITES                 = var.enabled_sites
+      ENABLED_TARGETS               = var.enabled_targets
     }
   }
 
