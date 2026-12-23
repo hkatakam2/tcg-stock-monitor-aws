@@ -2,6 +2,8 @@
 
 100% cloud-hosted monitor that checks Trading Card Game (TCG) product pages every hour for **new in-stock listings** and **restocks**, with **zero AI agents** in the runtime loop and **nothing running on your laptop**.
 
+> **Stakeholder & Leadership Overview:** See [docs/PROJECT_OVERVIEW.md](docs/PROJECT_OVERVIEW.md) for business value, end-to-end architecture, problems solved, cost breakdown, and the expansion roadmap.
+
 ## Architecture
 
 ```text
@@ -44,6 +46,7 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
 | `scripts/deploy.sh` | Bootstraps ECR, builds/pushes ARM64 image, applies Terraform stack |
 | `scripts/run_local.sh` | Optional local dev/debug wrapper (writes to `./state/`) |
 | `tests/` | Isolated unit tests (no AWS or internet required) |
+| `docs/PROJECT_OVERVIEW.md` | Stakeholder overview: business value, architecture, challenges solved, costs, and roadmap |
 
 ## Deploying to AWS
 
