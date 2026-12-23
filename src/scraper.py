@@ -97,6 +97,33 @@ async (cfg) => {
   );
   const selected = limit > 0 ? products.slice(0, limit) : products;
 
+  const normalizeImageUrl = (raw) => {
+    if (!raw) return "";
+    let url = "";
+    if (typeof raw === "string") {
+      url = raw.trim();
+    } else if (typeof raw === "object" && typeof raw.src === "string") {
+      url = raw.src.trim();
+    }
+    if (!url || url.toLowerCase().startsWith("data:")) return "";
+    if (url.startsWith("//")) return "https:" + url;
+    if (url.startsWith("/")) return window.location.origin + url;
+    return url;
+  };
+
+  const hasPreorderText = (value) => {
+    if (!value) return false;
+    const text = Array.isArray(value) ? value.join(" ") : String(value);
+    return /pre[-\\s]?order/i.test(text);
+  };
+
+  const formatMoney = (rawPrice) => {
+    if (rawPrice === null || rawPrice === undefined || rawPrice === "") return "";
+    const num = Number(rawPrice);
+    if (!Number.isFinite(num)) return "";
+    return `${currencyPrefix}${num.toFixed(2)}`;
+  };
+
   const formatVariantPrice = (variants) => {
     const availableVariants = variants.filter((v) => v && v.available === true);
     const pool = availableVariants.length > 0 ? availableVariants : variants;
@@ -113,13 +140,72 @@ async (cfg) => {
     return max > min ? `from ${formatted}` : formatted;
   };
 
+  const pickChosenVariant = (variants, availableVariants) => {
+    const pool = availableVariants.length > 0 ? availableVariants : variants;
+    if (pool.length === 0) return null;
+    let best = pool[0];
+    let bestPrice = best && best.price !== null && best.price !== undefined && best.price !== "" ? Number(best.price) : Infinity;
+    for (const v of pool.slice(1)) {
+      const vp = v && v.price !== null && v.price !== undefined && v.price !== "" ? Number(v.price) : Infinity;
+      if (Number.isFinite(vp) && vp < bestPrice) {
+        best = v;
+        bestPrice = vp;
+      }
+    }
+    return best;
+  };
+
   return selected.map((p) => {
     const variants = Array.isArray(p.variants) ? p.variants : [];
-    const isAvailable = variants.some((v) => v && v.available === true);
+    const availableVariantsList = variants.filter((v) => v && v.available === true);
+    const isAvailable = availableVariantsList.length > 0;
+    const chosenVariant = pickChosenVariant(variants, availableVariantsList);
+
+    const rawPrice = chosenVariant ? chosenVariant.price : p.price;
+    const rawCompare = chosenVariant ? chosenVariant.compare_at_price : p.compare_at_price;
+    const priceNum = rawPrice === null || rawPrice === undefined || rawPrice === "" ? NaN : Number(rawPrice);
+    const compareNum = rawCompare === null || rawCompare === undefined || rawCompare === "" ? NaN : Number(rawCompare);
+    const compareAtPrice =
+      Number.isFinite(compareNum) && Number.isFinite(priceNum) && compareNum > priceNum
+        ? formatMoney(compareNum)
+        : "";
+
+    const imageUrl =
+      normalizeImageUrl(p.featured_image) ||
+      normalizeImageUrl(Array.isArray(p.images) ? p.images[0] : "") ||
+      normalizeImageUrl(chosenVariant && chosenVariant.featured_image);
+
+    const variantId =
+      isAvailable && chosenVariant && chosenVariant.id ? String(chosenVariant.id) : "";
+
+    const variantTitles = [];
+    const seenVariantTitles = new Set();
+    for (const v of availableVariantsList) {
+      const vt = String((v && v.title) || "").replace(/\\s+/g, " ").trim();
+      if (!vt || vt.toLowerCase() === "default title") continue;
+      const key = vt.toLowerCase();
+      if (!seenVariantTitles.has(key)) {
+        seenVariantTitles.add(key);
+        variantTitles.push(vt);
+        if (variantTitles.length >= 5) break;
+      }
+    }
+
+    const title = String(p.title || p.handle || "").replace(/\\s+/g, " ").trim();
+    const productType = String(p.product_type || "").replace(/\\s+/g, " ").trim();
+    const isPreorder =
+      hasPreorderText(title) || hasPreorderText(productType) || hasPreorderText(p.tags);
+
     return {
-      title: String(p.title || p.handle || "").replace(/\\s+/g, " ").trim(),
+      title,
       url: `/collections/${collectionHandle}/products/${p.handle}`,
       price: formatVariantPrice(variants),
+      compare_at_price: compareAtPrice,
+      image_url: imageUrl,
+      variant_id: variantId,
+      available_variants: variantTitles,
+      product_type: productType,
+      is_preorder: isPreorder,
       availability: isAvailable ? "In Stock" : "Sold Out",
     };
   });
@@ -132,6 +218,33 @@ async (cfg) => {
   const limit = Number(cfg.limit || 0);
   const currencyPrefix = String(cfg.currency_prefix || "$");
   const pathMatch = (window.location.pathname || "").match(/\\/collections\\/([^/?#]+)/i);
+
+  const normalizeImageUrl = (raw) => {
+    if (!raw) return "";
+    let url = "";
+    if (typeof raw === "string") {
+      url = raw.trim();
+    } else if (typeof raw === "object" && typeof raw.src === "string") {
+      url = raw.src.trim();
+    }
+    if (!url || url.toLowerCase().startsWith("data:")) return "";
+    if (url.startsWith("//")) return "https:" + url;
+    if (url.startsWith("/")) return window.location.origin + url;
+    return url;
+  };
+
+  const hasPreorderText = (value) => {
+    if (!value) return false;
+    const text = Array.isArray(value) ? value.join(" ") : String(value);
+    return /pre[-\\s]?order/i.test(text);
+  };
+
+  const formatMoney = (rawPrice) => {
+    if (rawPrice === null || rawPrice === undefined || rawPrice === "") return "";
+    const num = Number(rawPrice);
+    if (!Number.isFinite(num)) return "";
+    return `${currencyPrefix}${num.toFixed(2)}`;
+  };
 
   const formatVariantPrice = (variants) => {
     const availableVariants = variants.filter((v) => v && v.available === true);
@@ -147,6 +260,21 @@ async (cfg) => {
     const max = Math.max(...nums);
     const formatted = `${currencyPrefix}${min.toFixed(2)}`;
     return max > min ? `from ${formatted}` : formatted;
+  };
+
+  const pickChosenVariant = (variants, availableVariants) => {
+    const pool = availableVariants.length > 0 ? availableVariants : variants;
+    if (pool.length === 0) return null;
+    let best = pool[0];
+    let bestPrice = best && best.price !== null && best.price !== undefined && best.price !== "" ? Number(best.price) : Infinity;
+    for (const v of pool.slice(1)) {
+      const vp = v && v.price !== null && v.price !== undefined && v.price !== "" ? Number(v.price) : Infinity;
+      if (Number.isFinite(vp) && vp < bestPrice) {
+        best = v;
+        bestPrice = vp;
+      }
+    }
+    return best;
   };
 
   if (pathMatch && typeof fetch === "function") {
@@ -194,11 +322,55 @@ async (cfg) => {
       const selected = limit > 0 ? products.slice(0, limit) : products;
       return selected.map((p) => {
         const variants = Array.isArray(p.variants) ? p.variants : [];
-        const isAvailable = variants.some((v) => v && v.available === true);
+        const availableVariantsList = variants.filter((v) => v && v.available === true);
+        const isAvailable = availableVariantsList.length > 0;
+        const chosenVariant = pickChosenVariant(variants, availableVariantsList);
+
+        const rawPrice = chosenVariant ? chosenVariant.price : p.price;
+        const rawCompare = chosenVariant ? chosenVariant.compare_at_price : p.compare_at_price;
+        const priceNum = rawPrice === null || rawPrice === undefined || rawPrice === "" ? NaN : Number(rawPrice);
+        const compareNum = rawCompare === null || rawCompare === undefined || rawCompare === "" ? NaN : Number(rawCompare);
+        const compareAtPrice =
+          Number.isFinite(compareNum) && Number.isFinite(priceNum) && compareNum > priceNum
+            ? formatMoney(compareNum)
+            : "";
+
+        const imageUrl =
+          normalizeImageUrl(p.featured_image) ||
+          normalizeImageUrl(Array.isArray(p.images) ? p.images[0] : "") ||
+          normalizeImageUrl(chosenVariant && chosenVariant.featured_image);
+
+        const variantId =
+          isAvailable && chosenVariant && chosenVariant.id ? String(chosenVariant.id) : "";
+
+        const variantTitles = [];
+        const seenVariantTitles = new Set();
+        for (const v of availableVariantsList) {
+          const vt = String((v && v.title) || "").replace(/\\s+/g, " ").trim();
+          if (!vt || vt.toLowerCase() === "default title") continue;
+          const key = vt.toLowerCase();
+          if (!seenVariantTitles.has(key)) {
+            seenVariantTitles.add(key);
+            variantTitles.push(vt);
+            if (variantTitles.length >= 5) break;
+          }
+        }
+
+        const title = String(p.title || p.handle || "").replace(/\\s+/g, " ").trim();
+        const productType = String(p.product_type || "").replace(/\\s+/g, " ").trim();
+        const isPreorder =
+          hasPreorderText(title) || hasPreorderText(productType) || hasPreorderText(p.tags);
+
         return {
-          title: String(p.title || p.handle || "").replace(/\\s+/g, " ").trim(),
+          title,
           url: `/collections/${collectionHandle}/products/${p.handle}`,
           price: formatVariantPrice(variants),
+          compare_at_price: compareAtPrice,
+          image_url: imageUrl,
+          variant_id: variantId,
+          available_variants: variantTitles,
+          product_type: productType,
+          is_preorder: isPreorder,
           availability: isAvailable ? "In Stock" : "Sold Out",
         };
       });
@@ -219,15 +391,22 @@ async (cfg) => {
     return rect.width > 0 && rect.height > 0;
   };
 
+  const cleanText = (el) => (el ? (el.textContent || "").replace(/\\s+/g, " ").trim() : "");
+  const moneyMatch = (text) => {
+    const m = String(text || "").match(/(?:CA|US)?\\$\\s?\\d[\\d,]*(?:\\.\\d{2})?/i);
+    return m ? m[0].replace(/\\s+/g, "") : "";
+  };
+
   return Array.from(document.querySelectorAll(itemSelector)).map((item) => {
     const link = item.querySelector(linkSelector);
     const url = link ? (link.getAttribute("href") || link.href || "").trim() : "";
 
     const titleEl = item.querySelector(titleSelector) || link;
-    const title = titleEl ? (titleEl.textContent || "").replace(/\\s+/g, " ").trim() : "";
+    const title = cleanText(titleEl);
 
     const priceEl = item.querySelector(priceSelector);
     let price = "";
+    let compareAtPrice = "";
     if (priceEl) {
       const isOnSale = priceEl.classList.contains("price--on-sale");
       const priceValueEl = isOnSale
@@ -237,9 +416,44 @@ async (cfg) => {
         : (priceEl.querySelector(".price__regular .price-item--regular")
             || priceEl.querySelector(".price-item--regular")
             || priceEl.querySelector(".price__sale .price-item--sale"));
-      const rawPriceText = priceValueEl ? priceValueEl.textContent : priceEl.textContent;
-      price = (rawPriceText || "").replace(/\\s+/g, " ").trim();
+      const rawPriceText = cleanText(priceValueEl || priceEl);
+      price = moneyMatch(rawPriceText) || rawPriceText;
+
+      if (isOnSale) {
+        const regEl =
+          priceEl.querySelector(".price__sale .price-item--regular") ||
+          priceEl.querySelector(".price-item--regular");
+        const regText = cleanText(regEl);
+        const cleanReg = moneyMatch(regText) || regText;
+        if (cleanReg && cleanReg !== price) {
+          compareAtPrice = cleanReg;
+        }
+      }
     }
+
+    const imgEl = item.querySelector("img");
+    let rawImg = "";
+    if (imgEl) {
+      const dataSrc = (imgEl.getAttribute("data-src") || "").trim();
+      if (dataSrc) {
+        rawImg = dataSrc.replace(/\\{width\\}/gi, "480");
+      } else {
+        rawImg = (imgEl.currentSrc || imgEl.getAttribute("src") || "").trim();
+      }
+    }
+    const imageUrl = normalizeImageUrl(rawImg);
+
+    let variantId = "";
+    const variantAttr =
+      (item.getAttribute("data-variant-id") || (link && link.getAttribute("data-variant-id")) || "").trim();
+    if (/^\\d+$/.test(variantAttr)) {
+      variantId = variantAttr;
+    } else if (url) {
+      const vm = url.match(/[?&]variant=(\\d+)/i);
+      if (vm) variantId = vm[1];
+    }
+
+    const isPreorder = hasPreorderText(title);
 
     const soldOutBadge = item.querySelector(".price__badge--sold-out");
     const isSoldOut =
@@ -250,6 +464,10 @@ async (cfg) => {
       title,
       url,
       price,
+      compare_at_price: compareAtPrice,
+      image_url: imageUrl,
+      variant_id: variantId,
+      is_preorder: isPreorder,
       availability: isSoldOut ? "Sold Out" : "In Stock",
     };
   }).filter((row) => row.url);

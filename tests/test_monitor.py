@@ -259,6 +259,93 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(health["targets"]["mtg_all"]["consecutive_errors"], 0)
             self.assertEqual(health["targets"]["magic_online"]["consecutive_errors"], 1)
 
+    def test_clean_price_text_and_enrichment_passthrough_with_legacy_baseline(self) -> None:
+        self.assertEqual(monitor._clean_price_text("$120.00"), "$120.00")
+        self.assertEqual(monitor._clean_price_text("CA$189.99"), "CA$189.99")
+        self.assertEqual(
+            monitor._clean_price_text("Regular price $199.99 Sale price $179.99 Unit price / per"),
+            "$179.99",
+        )
+        self.assertEqual(
+            monitor._clean_price_text("Regular price CA$149.99"),
+            "CA$149.99",
+        )
+        self.assertIsNone(monitor._clean_price_text("   "))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = self._make_workspace(tmpdir)
+            baseline_path = Path(tmpdir) / "baselines/hobbiesville-mtg-all.json"
+            baseline_path.parent.mkdir(parents=True, exist_ok=True)
+            # Minimal legacy baseline without any enrichment keys.
+            baseline_path.write_text(
+                json.dumps(
+                    {
+                        "target_id": "mtg_all",
+                        "items": {
+                            "box-a": {
+                                "handle": "box-a",
+                                "title": "Box A",
+                                "url": "https://www.hobbiesville.com/products/box-a",
+                                "price": "CA$100.00",
+                                "availability": "out_of_stock",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            scrape = {
+                "targets": {
+                    "mtg_all": {
+                        "items": [
+                            {
+                                "title": "Box A",
+                                "url": "https://www.hobbiesville.com/products/box-a",
+                                "price": "Regular price CA$120.00 Sale price CA$109.99",
+                                "compare_at_price": "CA$120.00",
+                                "image_url": "//cdn.shopify.com/box-a.jpg",
+                                "variant_id": "99887766",
+                                "available_variants": ["Default Title", "Booster Box", "Case"],
+                                "product_type": "Booster Box",
+                                "is_preorder": True,
+                                "availability": "In Stock",
+                            },
+                            {
+                                "title": "New Box B",
+                                "url": "https://www.hobbiesville.com/products/box-b",
+                                "price": "CA$59.99",
+                                "image_url": "data:image/gif;base64,R0lGODlh",
+                                "variant_id": "bad-id",
+                                "availability": "In Stock",
+                            },
+                        ]
+                    }
+                }
+            }
+            res = monitor.batch_diff(config_path, scrape, allow_init=False)
+            restock = res["alerts"]["restocks"][0]
+            self.assertEqual(restock["price"], "CA$109.99")
+            self.assertEqual(restock["previous_price"], "CA$100.00")
+            self.assertEqual(restock["compare_at_price"], "CA$120.00")
+            self.assertEqual(restock["image_url"], "https://cdn.shopify.com/box-a.jpg")
+            self.assertEqual(restock["variant_id"], "99887766")
+            self.assertEqual(restock["available_variants"], ["Booster Box", "Case"])
+            self.assertEqual(restock["product_type"], "Booster Box")
+            self.assertTrue(restock["is_preorder"])
+            self.assertEqual(
+                restock["target_url"],
+                "https://www.hobbiesville.com/collections/magic-the-gathering",
+            )
+
+            new_item = res["alerts"]["new_in_stock"][0]
+            self.assertNotIn("image_url", new_item)
+            self.assertNotIn("variant_id", new_item)
+            self.assertEqual(
+                new_item["target_url"],
+                "https://www.hobbiesville.com/collections/magic-the-gathering",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

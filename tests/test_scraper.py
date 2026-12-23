@@ -198,6 +198,9 @@ class ScraperTests(unittest.TestCase):
             ["#Collection ul.grid--view-items > li.grid__item--collection-template"],
         )
         self.assertEqual(len(items), 1)
+        for js_src in (scraper._HOBBIESVILLE_JS, scraper._LAYTONGAMING_JS):
+            for key in ("compare_at_price", "image_url", "variant_id", "is_preorder"):
+                self.assertIn(key, js_src)
 
     def test_laytongaming_js_targets_clean_price_elements(self) -> None:
         self.assertIn(".price__regular .price-item--regular", scraper._LAYTONGAMING_JS)

@@ -200,6 +200,47 @@ def _extract_entries(input_data: Any) -> Dict[str, Dict[str, Any]]:
     raise ValueError("Input must be {'targets': {...}} or a list of target result objects")
 
 
+_NOISY_PRICE_RE = re.compile(r"(?:regular|sale|unit)\s+price", re.IGNORECASE)
+_MONEY_RE = re.compile(r"(?:CA|US)?\$\s?\d[\d,]*(?:\.\d{2})?", re.IGNORECASE)
+
+
+def _clean_price_text(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    text = _WHITESPACE_RE.sub(" ", str(raw).strip())
+    if not text:
+        return None
+    if _NOISY_PRICE_RE.search(text):
+        # Prefer explicit sale price if present, otherwise first currency match.
+        sale_match = re.search(
+            r"sale\s+price\b[^$\d]*?((?:CA|US)?\$\s?\d[\d,]*(?:\.\d{2})?)",
+            text,
+            re.IGNORECASE,
+        )
+        if sale_match:
+            return _WHITESPACE_RE.sub("", sale_match.group(1))
+        first_match = _MONEY_RE.search(text)
+        if first_match:
+            return _WHITESPACE_RE.sub("", first_match.group(0))
+    return text
+
+
+def _normalize_image_url(raw: Any, base_url: str) -> Optional[str]:
+    if not raw:
+        return None
+    url = str(raw).strip()
+    if not url or url.lower().startswith("data:"):
+        return None
+    if url.startswith("//"):
+        url = "https:" + url
+    elif url.startswith("/") and base_url:
+        url = base_url.rstrip("/") + url
+    split = urlsplit(url)
+    if split.scheme not in ("http", "https") or not split.netloc:
+        return None
+    return url
+
+
 def _normalize_item(raw_item: Dict[str, Any], default_site: str, base_url: str) -> Dict[str, Any]:
     if not isinstance(raw_item, dict):
         raise ValueError("Each item must be a JSON object")
@@ -216,7 +257,29 @@ def _normalize_item(raw_item: Dict[str, Any], default_site: str, base_url: str) 
         url = f"{base_url.rstrip('/')}/products/{handle}"
 
     title = str(raw_item.get("title") or handle).strip()
-    price = str(raw_item.get("price") or "").strip() or None
+    price = _clean_price_text(raw_item.get("price"))
+    compare_at_price = _clean_price_text(raw_item.get("compare_at_price"))
+    image_url = _normalize_image_url(raw_item.get("image_url"), base_url)
+
+    raw_variant_id = str(raw_item.get("variant_id") or "").strip()
+    variant_id = raw_variant_id if raw_variant_id.isdigit() else None
+
+    available_variants: List[str] = []
+    raw_variants = raw_item.get("available_variants")
+    if isinstance(raw_variants, list):
+        seen_variants = set()
+        for entry in raw_variants:
+            cleaned = _WHITESPACE_RE.sub(" ", str(entry or "").strip())
+            if not cleaned or cleaned.lower() == "default title":
+                continue
+            key = cleaned.lower()
+            if key not in seen_variants:
+                seen_variants.add(key)
+                available_variants.append(cleaned)
+
+    product_type = _WHITESPACE_RE.sub(" ", str(raw_item.get("product_type") or "").strip()) or None
+    is_preorder = bool(raw_item.get("is_preorder"))
+
     availability_raw = raw_item.get("availability")
     availability = normalize_availability(
         availability_raw if availability_raw is not None else raw_item.get("status")
@@ -227,6 +290,12 @@ def _normalize_item(raw_item: Dict[str, Any], default_site: str, base_url: str) 
         "title": title,
         "url": url,
         "price": price,
+        "compare_at_price": compare_at_price,
+        "image_url": image_url,
+        "variant_id": variant_id,
+        "available_variants": available_variants,
+        "product_type": product_type,
+        "is_preorder": is_preorder,
         "availability": availability,
         "site": default_site,
     }
@@ -249,6 +318,18 @@ def _dedupe_items(
                 existing["availability"] = item["availability"]
             if not existing.get("price") and item.get("price"):
                 existing["price"] = item["price"]
+            if not existing.get("compare_at_price") and item.get("compare_at_price"):
+                existing["compare_at_price"] = item["compare_at_price"]
+            if not existing.get("image_url") and item.get("image_url"):
+                existing["image_url"] = item["image_url"]
+            if not existing.get("variant_id") and item.get("variant_id"):
+                existing["variant_id"] = item["variant_id"]
+            if not existing.get("available_variants") and item.get("available_variants"):
+                existing["available_variants"] = item["available_variants"]
+            if not existing.get("product_type") and item.get("product_type"):
+                existing["product_type"] = item["product_type"]
+            if item.get("is_preorder"):
+                existing["is_preorder"] = True
             if existing.get("title") == handle and item.get("title") != handle:
                 existing["title"] = item["title"]
             if not existing.get("url") and item.get("url"):
@@ -326,6 +407,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
 
             target_cfg = targets_by_id[target_id]
             target_name = str(target_cfg.get("name") or target_id)
+            target_url = str(target_cfg.get("url") or "").strip() or None
             site_id = str(target_cfg.get("site") or "")
             site_cfg = sites_cfg.get(site_id) or {}
             base_url = str(site_cfg.get("base_url") or "")
@@ -340,12 +422,14 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                     {
                         "target_id": target_id,
                         "target_name": target_name,
+                        "target_url": target_url,
                         "error": err_msg,
                         "consecutive_errors": consecutive,
                     }
                 )
                 target_results[target_id] = {
                     "target_name": target_name,
+                    "target_url": target_url,
                     "ok": False,
                     "error": err_msg,
                     "consecutive_errors": consecutive,
@@ -361,12 +445,14 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                     {
                         "target_id": target_id,
                         "target_name": target_name,
+                        "target_url": target_url,
                         "error": err_msg,
                         "consecutive_errors": consecutive,
                     }
                 )
                 target_results[target_id] = {
                     "target_name": target_name,
+                    "target_url": target_url,
                     "ok": False,
                     "error": err_msg,
                     "consecutive_errors": consecutive,
@@ -383,12 +469,14 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                     {
                         "target_id": target_id,
                         "target_name": target_name,
+                        "target_url": target_url,
                         "error": err_msg,
                         "consecutive_errors": consecutive,
                     }
                 )
                 target_results[target_id] = {
                     "target_name": target_name,
+                    "target_url": target_url,
                     "ok": False,
                     "error": err_msg,
                     "consecutive_errors": consecutive,
@@ -404,12 +492,14 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                         {
                             "target_id": target_id,
                             "target_name": target_name,
+                            "target_url": target_url,
                             "error": err_msg,
                             "consecutive_errors": consecutive,
                         }
                     )
                     target_results[target_id] = {
                         "target_name": target_name,
+                        "target_url": target_url,
                         "ok": False,
                         "error": err_msg,
                         "consecutive_errors": consecutive,
@@ -442,6 +532,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                 initialized_count += 1
                 target_results[target_id] = {
                     "target_name": target_name,
+                    "target_url": target_url,
                     "ok": True,
                     "initialized": True,
                     "seeded_count": len(seeded_items),
@@ -467,6 +558,23 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
             t_new_other: List[Dict[str, Any]] = []
             preserved_unknown = 0
 
+            def _enrich_alert(base: Dict[str, Any], src_item: Dict[str, Any]) -> Dict[str, Any]:
+                if target_url:
+                    base["target_url"] = target_url
+                if src_item.get("compare_at_price"):
+                    base["compare_at_price"] = src_item["compare_at_price"]
+                if src_item.get("image_url"):
+                    base["image_url"] = src_item["image_url"]
+                if src_item.get("variant_id"):
+                    base["variant_id"] = src_item["variant_id"]
+                if src_item.get("available_variants"):
+                    base["available_variants"] = list(src_item["available_variants"])
+                if src_item.get("product_type"):
+                    base["product_type"] = src_item["product_type"]
+                if src_item.get("is_preorder"):
+                    base["is_preorder"] = True
+                return base
+
             for handle, item in scraped_items.items():
                 if handle not in updated_items:
                     record = {
@@ -490,7 +598,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                         "availability": item["availability"],
                     }
                     if item["availability"] == "in_stock":
-                        t_new_in_stock.append(alert)
+                        t_new_in_stock.append(_enrich_alert(alert, item))
                     else:
                         t_new_other.append(alert)
                 else:
@@ -505,7 +613,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                         effective_avail = scraped_avail
 
                     if prev_avail == "out_of_stock" and effective_avail == "in_stock":
-                        t_restocks.append(
+                        restock_alert = _enrich_alert(
                             {
                                 "target_id": target_id,
                                 "target_name": target_name,
@@ -516,8 +624,12 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                                 "price": item["price"],
                                 "previous_availability": prev_avail,
                                 "availability": effective_avail,
-                            }
+                            },
+                            item,
                         )
+                        if old.get("price"):
+                            restock_alert["previous_price"] = old.get("price")
+                        t_restocks.append(restock_alert)
 
                     old["title"] = item["title"] or old.get("title") or handle
                     old["url"] = item["url"] or old.get("url")
@@ -544,6 +656,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
             succeeded += 1
             target_results[target_id] = {
                 "target_name": target_name,
+                "target_url": target_url,
                 "ok": True,
                 "initialized": False,
                 "scraped_count": len(scraped_items),
