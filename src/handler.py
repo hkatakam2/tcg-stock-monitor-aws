@@ -16,6 +16,7 @@ from src import monitor, notifier, scraper
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "targets.json"
 DEFAULT_STATE_DIR = REPO_ROOT / "state"
+DEFAULT_ERROR_THRESHOLD = 2
 
 
 def _is_not_found_error(exc: Exception) -> bool:
@@ -515,7 +516,8 @@ def lambda_handler(event: Optional[Dict[str, Any]], context: Any) -> Dict[str, A
         event.get("notify_on_no_change", os.environ.get("DISCORD_NOTIFY_ON_NO_CHANGE", "false"))
     )
     error_threshold = _parse_int(
-        event.get("error_threshold", os.environ.get("DISCORD_ERROR_THRESHOLD")), 1
+        event.get("error_threshold", os.environ.get("DISCORD_ERROR_THRESHOLD")),
+        DEFAULT_ERROR_THRESHOLD,
     )
     error_repeat_interval = _parse_int(
         event.get("error_repeat_interval", os.environ.get("DISCORD_ERROR_REPEAT_INTERVAL")), 6
@@ -627,8 +629,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--error-threshold",
         type=int,
-        default=_parse_int(os.environ.get("DISCORD_ERROR_THRESHOLD"), 1),
-        help="Consecutive failures per target before sending an error alert (default: 1).",
+        default=_parse_int(os.environ.get("DISCORD_ERROR_THRESHOLD"), DEFAULT_ERROR_THRESHOLD),
+        help="Consecutive failures per target before sending an error alert (default: 2).",
     )
     parser.add_argument(
         "--error-repeat-interval",
