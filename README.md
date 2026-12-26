@@ -1,5 +1,7 @@
 # TCG Stock & Restock Monitor (AWS Cloud-Only)
 
+[![CI](https://github.com/hkatakam2/tcg-stock-monitor-aws/actions/workflows/ci.yml/badge.svg)](https://github.com/hkatakam2/tcg-stock-monitor-aws/actions/workflows/ci.yml)
+
 100% cloud-hosted monitor that checks Trading Card Game (TCG) product pages every hour for **new in-stock listings** and **restocks**, with **zero AI agents** in the runtime loop and **nothing running on your laptop**.
 
 > **Stakeholder & Leadership Overview:** See [docs/PROJECT_OVERVIEW.md](docs/PROJECT_OVERVIEW.md) for business value, end-to-end architecture, problems solved, cost breakdown, and the expansion roadmap.
@@ -45,6 +47,13 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
 | `infra/` | Terraform config for ECR, S3, IAM, Lambda, EventBridge Scheduler, Budget |
 | `scripts/deploy.sh` | Bootstraps ECR, builds/pushes ARM64 image, applies Terraform stack |
 | `scripts/run_local.sh` | Optional local dev/debug wrapper (writes to `./state/`) |
+| `scripts/check.sh` | Single-command local pre-PR verification runner |
+| `scripts/validate_config.py` | Validates `targets.json` schema, safe paths, HTTPS URLs, and USD pricing |
+| `scripts/check_pr_hygiene.py` | Verifies linked issue and completed PR checklist in GitHub Actions |
+| `pyproject.toml` | `ruff` and `pytest` configuration shared between local and CI checks |
+| `.github/` | Issue forms, PR template, and GitHub Actions workflows (`ci.yml`, `pr-hygiene.yml`) |
+| `CONTRIBUTING.md` | Trunk-based development workflow, CI checks, and manual deploy guide |
+| `AGENTS.md` | Concise rules for AI coding agents working on this repo |
 | `tests/` | Isolated unit tests (no AWS or internet required) |
 | `docs/PROJECT_OVERVIEW.md` | Stakeholder overview: business value, architecture, challenges solved, costs, and roadmap |
 
@@ -116,6 +125,16 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
    ```bash
    terraform -chdir=infra destroy
    ```
+
+## Development Workflow (Trunk-Based Development & CI)
+
+`main` stays operational at all times. Every modification follows a short-lived branch workflow documented in [CONTRIBUTING.md](CONTRIBUTING.md):
+
+1. Open a GitHub Issue using a template in `.github/ISSUE_TEMPLATE/` with an **Acceptance Criteria** checklist.
+2. Create a temporary branch from `main` (`<type>/<issue-num>-<short-slug>`).
+3. Run `./scripts/check.sh` locally before pushing.
+4. Open a PR linking the issue (`Closes #<issue-num>`) and complete the verification checklist.
+5. Wait for **`CI Gate`** and **`PR Hygiene`** to pass, then squash-merge to `main` (auto-deletes branch and closes the issue).
 
 ## Developer Testing (Optional Local Dry-Run)
 

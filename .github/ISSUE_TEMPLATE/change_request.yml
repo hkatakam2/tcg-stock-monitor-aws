@@ -1,0 +1,60 @@
+name: Feature / Modification
+description: Propose a feature, target/retailer addition, or behavioral change with acceptance criteria
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary & Goal
+      description: Briefly describe what you want to change and why.
+      placeholder: e.g., Add monitoring for a new Shopify collection or adjust Discord alert formatting.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Affected Areas
+      description: Select the parts of the repository expected to change.
+      options:
+        - label: "`src/scraper.py`"
+        - label: "`src/monitor.py`"
+        - label: "`src/notifier.py`"
+        - label: "`src/handler.py`"
+        - label: "`targets.json`"
+        - label: "`infra/`"
+        - label: "`Dockerfile` / `scripts/`"
+        - label: "`tests/` / `docs/`"
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance Criteria Checklist
+      description: Define concrete, testable criteria that must be checked off before merging to `main`.
+      value: |
+        - [ ] Desired behavior is implemented on a short-lived temporary branch from `main`
+        - [ ] Unit tests are added or updated to cover the new or changed behavior
+        - [ ] Local verification passes (`./scripts/check.sh`)
+        - [ ] Documentation (`README.md` / `targets.json` notes / `docs/`) is updated if applicable
+        - [ ] All GitHub Actions CI and PR Hygiene checks pass before merging to `main`
+    validations:
+      required: true
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Plan
+      description: Describe how you will verify this change (e.g., `./scripts/check.sh`, `./scripts/run_local.sh --dry-run`, `terraform -chdir=infra plan`).
+      placeholder: |
+        - Run `./scripts/check.sh`
+        - Run `./scripts/run_local.sh --dry-run --target <id>`
+    validations:
+      required: true
+
+  - type: textarea
+    id: guardrails
+    attributes:
+      label: Out of Scope / Operational Guardrails
+      description: Optional notes on what must stay unchanged (e.g., no AWS redeploy, no silent baseline wipe, USD pricing preserved).
+    validations:
+      required: false
