@@ -99,14 +99,15 @@ flowchart LR
    The schedule `tcg-stock-monitor-hourly` (default timezone `America/Los_Angeles`, `flexible_time_window = OFF`) invokes the `tcg-stock-monitor` Lambda function using a dedicated least-privilege scheduler IAM role.
 2. **State Download (`src/handler.py` → `S3StateStore.download_state`)**
    Lambda pulls the existing `baselines/*.json` files and `run_health.json` from the private S3 bucket into an ephemeral temporary directory under `/tmp`. Missing files (e.g., on first run or for a newly added target) are handled gracefully.
-3. **Isolated Headless Scraping (`src/scraper.py`)**
-   For each target, the scraper launches a **fresh isolated headless Chromium browser** (built on `mcr.microsoft.com/playwright/python:v1.52.0-noble`), opens the collection page, and paginates the store's first-party Shopify endpoint: `/collections/<handle>/products.json?limit=250&page=N` (up to `max_pages: 40`, i.e., 10,000 SKUs per collection), appending `&currency=USD` and verifying the active store currency so every price is reported in USD.
-   - **Hang protection**: Each scrape attempt runs in an isolated child process with a hard watchdog (`DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 60`); in-page fetches have a 20-second timeout. A stuck browser is killed instead of consuming the whole Lambda timeout.
+3. **Hybrid HTTP-First Scraping with Playwright Fallback (`src/scraper.py`)**
+   For Shopify targets (Hobbiesville and Layton Gaming), the scraper first queries the store's first-party endpoint directly over Python stdlib HTTP (`urllib.request` + `http.cookiejar`): `/collections/<handle>/products.json?limit=250&page=N&currency=USD` (up to `max_pages: 40`, i.e., 10,000 SKUs per collection), verifying the active store currency via `/cart.js?currency=USD` and session cookies so every price is reported in USD without launching Chromium.
+   - **Automatic Playwright fallback**: If page 1 direct HTTP is blocked or unavailable (e.g., HTTP 403/429, JS challenge, timeout, or non-JSON response), it automatically falls back to an **isolated headless Chromium subprocess** (built on `mcr.microsoft.com/playwright/python:v1.52.0-noble`), logging the transport used (`http`, `playwright`, or `playwright-fallback`).
+   - **Hang protection**: Direct HTTP requests use a 20-second timeout; Playwright attempts run in an isolated child process with a hard 60-second watchdog (`DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 60`), atomic result persistence before teardown, a 5-second teardown guard, and per-stage watchdog diagnostics.
    - **Rich metadata**: Captures thumbnails, compare-at (previous) prices, available variant IDs/titles, product type, and pre-order flags with zero extra HTTP requests.
    - **Multi-variant pricing (`formatVariantPrice`)**: Considers available variants first (falling back to all variants if sold out), computes min/max prices, and renders clean output like `$149.99` or `from $24.99` when variants span a price range.
    - **Availability**: Marks a product `In Stock` if any variant reports `available === true`, otherwise `Sold Out`.
-   - **Resilience & fallback**: Layton Gaming retains a DOM grid extraction fallback if page 1 `products.json` is unavailable. Both sites fail loudly on HTTP or fetch errors past page 1 so partial failures never silently truncate the catalog.
-   - **Retries & diagnostics**: Each target allows 1 retry (`max_retries: 1`) with a 10-second wait (`retry_wait_seconds: 10`). Failures emit structured `[scrape-diag]` JSON logs (HTTP status, final URL, page title, selector counts, body snippet, HTTP/failed request samples) to CloudWatch.
+   - **Resilience & fallback**: Layton Gaming retains a DOM grid extraction fallback if page 1 `products.json` is unavailable. Both sites fail loudly on HTTP or fetch errors past page 1 (or on currency mismatch) so partial failures never silently truncate the catalog.
+   - **Retries & diagnostics**: Each target allows 1 retry (`max_retries: 1`) with a 10-second wait (`retry_wait_seconds: 10`). Failures emit structured `[scrape-diag]` JSON logs (HTTP status, final URL, page title, selector counts, body snippet, HTTP/failed request samples, or stuck watchdog stage) to CloudWatch.
 4. **Deterministic Diff Engine (`src/monitor.py`)**
    Pure Python standard library—zero third-party packages and zero network calls.
    - Canonicalizes product URLs/handles via `normalize_handle` (stripping query params, fragments, and trailing slashes).
@@ -132,7 +133,7 @@ flowchart LR
 | :--- | :--- |
 | `targets.json` | Declarative config for sites, extraction settings, retry behavior, and all 5 monitored collections |
 | `src/handler.py` | AWS Lambda entrypoint (`STATE_BACKEND=s3`), local CLI (`STATE_BACKEND=local`), filtering, dry-run & silent resync orchestration |
-| `src/scraper.py` | Headless Playwright/Chromium scraper, paginated Shopify `products.json` extractor, Layton Gaming DOM fallback, retries & diagnostics |
+| `src/scraper.py` | Hybrid direct-HTTP Shopify `products.json` scraper with headless Playwright/Chromium fallback, Layton Gaming DOM fallback, retries & stage diagnostics |
 | `src/monitor.py` | Pure stdlib diff engine, handle/status normalization, health tracking, locking & atomic writes |
 | `src/notifier.py` | Cross-target deduplication, rich buying cards, heartbeats, error/crash alerts, sample previews, Discord limit handling, stdlib HTTP sender |
 | `Dockerfile` | Builds on `mcr.microsoft.com/playwright/python:v1.52.0-noble` with pinned `playwright==1.52.0`, `boto3`, and `awslambdaric` |

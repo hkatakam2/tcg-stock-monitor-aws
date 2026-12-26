@@ -3,16 +3,22 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime
+import http.cookiejar
 import json
+import math
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
+import urllib.error
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+import urllib.request
 
 
 DEFAULT_USER_AGENT = (
@@ -43,6 +49,10 @@ DEFAULT_TIMEOUT_MS = 30_000
 DEFAULT_FETCH_TIMEOUT_MS = 20_000
 DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 60
 DEFAULT_TEARDOWN_TIMEOUT_SECONDS = 5
+SHOPIFY_HTTP_SITES = frozenset({"hobbiesville", "laytongaming"})
+_PREORDER_RE = re.compile(r"pre[-\s]?order", re.IGNORECASE)
+_COLLECTION_HANDLE_RE = re.compile(r"/collections/([^/?#]+)", re.IGNORECASE)
+_WHITESPACE_RE = re.compile(r"\s+")
 
 
 def _apply_url_currency(url: str, currency: Optional[str]) -> str:
@@ -1139,14 +1149,354 @@ def _run_single_target_worker_cli(
     return 0
 
 
+def _normalize_shopify_image_url(raw: Any, origin: str) -> str:
+    if not raw:
+        return ""
+    url = ""
+    if isinstance(raw, str):
+        url = raw.strip()
+    elif isinstance(raw, dict) and isinstance(raw.get("src"), str):
+        url = raw["src"].strip()
+    if not url or url.lower().startswith("data:"):
+        return ""
+    if url.startswith("//"):
+        return f"https:{url}"
+    if url.startswith("/"):
+        return f"{origin}{url}"
+    return url
+
+
+def _has_preorder_text(value: Any) -> bool:
+    if not value:
+        return False
+    text = " ".join(str(part) for part in value) if isinstance(value, list) else str(value)
+    return bool(_PREORDER_RE.search(text))
+
+
+def _parse_float(raw: Any) -> Optional[float]:
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return None
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _format_shopify_money(raw_price: Any, currency_prefix: str) -> str:
+    num = _parse_float(raw_price)
+    if num is None:
+        return ""
+    return f"{currency_prefix}{num:.2f}"
+
+
+def _format_shopify_variant_price(variants: List[Dict[str, Any]], currency_prefix: str) -> str:
+    available_variants = [v for v in variants if isinstance(v, dict) and v.get("available") is True]
+    pool = available_variants if available_variants else variants
+    nums: List[float] = []
+    for variant in pool:
+        if not isinstance(variant, dict):
+            continue
+        parsed = _parse_float(variant.get("price"))
+        if parsed is not None:
+            nums.append(parsed)
+    if not nums:
+        return ""
+    min_price = min(nums)
+    max_price = max(nums)
+    formatted = f"{currency_prefix}{min_price:.2f}"
+    return f"from {formatted}" if max_price > min_price else formatted
+
+
+def _pick_shopify_chosen_variant(
+    variants: List[Dict[str, Any]],
+    available_variants: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    pool = available_variants if available_variants else [v for v in variants if isinstance(v, dict)]
+    if not pool:
+        return None
+    best = pool[0]
+    best_price_raw = _parse_float(best.get("price"))
+    best_price = best_price_raw if best_price_raw is not None else math.inf
+    for candidate in pool[1:]:
+        cand_price = _parse_float(candidate.get("price"))
+        if cand_price is not None and cand_price < best_price:
+            best = candidate
+            best_price = cand_price
+    return best
+
+
+def _parse_shopify_created_at(raw: Any) -> float:
+    if not raw or not isinstance(raw, str):
+        return 0.0
+    text = raw.strip()
+    if not text:
+        return 0.0
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _transform_shopify_products(
+    products: List[Dict[str, Any]],
+    *,
+    collection_handle: str,
+    origin: str,
+    currency_prefix: str,
+    limit: int = 0,
+) -> List[Dict[str, Any]]:
+    sorted_products = sorted(
+        products,
+        key=lambda p: _parse_shopify_created_at(p.get("created_at")),
+        reverse=True,
+    )
+    selected = sorted_products[:limit] if limit > 0 else sorted_products
+
+    items: List[Dict[str, Any]] = []
+    for product in selected:
+        raw_variants = product.get("variants")
+        variants = [v for v in raw_variants if isinstance(v, dict)] if isinstance(raw_variants, list) else []
+        available_variants = [v for v in variants if v.get("available") is True]
+        is_available = bool(available_variants)
+        chosen_variant = _pick_shopify_chosen_variant(variants, available_variants)
+
+        raw_price = chosen_variant.get("price") if chosen_variant else product.get("price")
+        raw_compare = (
+            chosen_variant.get("compare_at_price") if chosen_variant else product.get("compare_at_price")
+        )
+        price_num = _parse_float(raw_price)
+        compare_num = _parse_float(raw_compare)
+        compare_at_price = (
+            _format_shopify_money(compare_num, currency_prefix)
+            if compare_num is not None and price_num is not None and compare_num > price_num
+            else ""
+        )
+
+        images = product.get("images")
+        first_image = images[0] if isinstance(images, list) and images else ""
+        image_url = (
+            _normalize_shopify_image_url(product.get("featured_image"), origin)
+            or _normalize_shopify_image_url(first_image, origin)
+            or _normalize_shopify_image_url(
+                chosen_variant.get("featured_image") if chosen_variant else "", origin
+            )
+        )
+
+        variant_id = (
+            str(chosen_variant.get("id"))
+            if is_available and chosen_variant and chosen_variant.get("id")
+            else ""
+        )
+
+        variant_titles: List[str] = []
+        seen_variant_titles = set()
+        for variant in available_variants:
+            vt = _WHITESPACE_RE.sub(" ", str(variant.get("title") or "")).strip()
+            if not vt or vt.lower() == "default title":
+                continue
+            key = vt.lower()
+            if key not in seen_variant_titles:
+                seen_variant_titles.add(key)
+                variant_titles.append(vt)
+                if len(variant_titles) >= 5:
+                    break
+
+        handle = str(product.get("handle") or "").strip()
+        title = _WHITESPACE_RE.sub(" ", str(product.get("title") or handle)).strip()
+        product_type = _WHITESPACE_RE.sub(" ", str(product.get("product_type") or "")).strip()
+        is_preorder = (
+            _has_preorder_text(title)
+            or _has_preorder_text(product_type)
+            or _has_preorder_text(product.get("tags"))
+        )
+
+        items.append(
+            {
+                "title": title,
+                "url": f"/collections/{collection_handle}/products/{handle}",
+                "price": _format_shopify_variant_price(variants, currency_prefix),
+                "compare_at_price": compare_at_price,
+                "image_url": image_url,
+                "variant_id": variant_id,
+                "available_variants": variant_titles,
+                "product_type": product_type,
+                "is_preorder": is_preorder,
+                "availability": "In Stock" if is_available else "Sold Out",
+            }
+        )
+    return items
+
+
+def _scrape_shopify_http_target(
+    target_cfg: Dict[str, Any],
+    site_cfg: Dict[str, Any],
+    *,
+    opener: Any = None,
+    cookie_jar: Optional[http.cookiejar.CookieJar] = None,
+) -> Dict[str, Any]:
+    """Fetch full Shopify collection catalog via stdlib HTTP products.json fast-path."""
+    url = str(target_cfg.get("url") or "").strip()
+    if not url:
+        return {"ok": False, "fallback": False, "error": "Missing target URL"}
+
+    split = urlsplit(url)
+    if split.scheme not in ("http", "https") or not split.netloc:
+        return {"ok": False, "fallback": True, "error": f"Invalid target URL for HTTP fast-path: {url!r}"}
+
+    path_match = _COLLECTION_HANDLE_RE.search(split.path or "")
+    if not path_match:
+        return {
+            "ok": False,
+            "fallback": True,
+            "error": f"Could not parse collection handle from {split.path!r}",
+        }
+
+    origin = f"{split.scheme}://{split.netloc}"
+    collection_handle = path_match.group(1)
+    max_pages = max(1, int(site_cfg.get("max_pages") or 40))
+    limit = int(site_cfg.get("limit") or 0)
+    currency_prefix = str(site_cfg.get("currency_prefix") or "$")
+    raw_currency = site_cfg.get("currency")
+    target_currency = (
+        "USD" if raw_currency is None else str(raw_currency).strip().upper()
+    )
+    currency_query = f"&currency={quote(target_currency, safe='')}" if target_currency else ""
+    fetch_timeout_s = max(
+        1.0, float(site_cfg.get("fetch_timeout_ms") or DEFAULT_FETCH_TIMEOUT_MS) / 1000.0
+    )
+
+    jar = cookie_jar if cookie_jar is not None else http.cookiejar.CookieJar()
+    http_opener = (
+        opener
+        if opener is not None
+        else urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    )
+
+    headers = {
+        "User-Agent": _default_user_agent(),
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    def _cookie_currency() -> str:
+        for cookie in jar:
+            if cookie.name == "cart_currency" and cookie.value:
+                return str(cookie.value).strip().upper()
+        return ""
+
+    def _get_json(full_url: str) -> Tuple[Any, Dict[str, str]]:
+        req = urllib.request.Request(full_url, headers=headers, method="GET")
+        with http_opener.open(req, timeout=fetch_timeout_s) as resp:
+            status = getattr(resp, "status", 200)
+            if status >= 400:
+                raise urllib.error.HTTPError(
+                    full_url, status, f"HTTP {status}", getattr(resp, "headers", None), None  # type: ignore[arg-type]
+                )
+            body = resp.read().decode("utf-8")
+            resp_headers = dict(resp.headers.items()) if getattr(resp, "headers", None) else {}
+        return json.loads(body), resp_headers
+
+    if target_currency:
+        cart_url = f"{origin}/cart.js?currency={quote(target_currency, safe='')}"
+        try:
+            cart_data, _ = _get_json(cart_url)
+        except Exception as exc:
+            return {"ok": False, "fallback": True, "error": f"Shopify cart.js failed: {exc}"}
+        active_currency = ""
+        if isinstance(cart_data, dict):
+            active_currency = str(cart_data.get("currency") or "").strip().upper()
+        if not active_currency:
+            active_currency = _cookie_currency()
+        if active_currency and active_currency != target_currency:
+            return {
+                "ok": False,
+                "fallback": False,
+                "error": f"Expected currency {target_currency}, got {active_currency}",
+            }
+
+    seen = set()
+    products: List[Dict[str, Any]] = []
+    for page_num in range(1, max_pages + 1):
+        page_url = (
+            f"{origin}/collections/{collection_handle}/products.json"
+            f"?limit=250&page={page_num}{currency_query}"
+        )
+        try:
+            pj_data, _ = _get_json(page_url)
+        except Exception as exc:
+            if page_num == 1:
+                return {"ok": False, "fallback": True, "error": f"Shopify products.json page 1 failed: {exc}"}
+            return {
+                "ok": False,
+                "fallback": False,
+                "error": f"Shopify products.json page {page_num} failed: {exc}",
+            }
+
+        if target_currency:
+            cookie_curr = _cookie_currency()
+            if cookie_curr and cookie_curr != target_currency:
+                return {
+                    "ok": False,
+                    "fallback": False,
+                    "error": f"Expected currency {target_currency}, got {cookie_curr}",
+                }
+
+        if not isinstance(pj_data, dict) or not isinstance(pj_data.get("products"), list):
+            if page_num == 1:
+                return {
+                    "ok": False,
+                    "fallback": True,
+                    "error": "Shopify products.json page 1 returned invalid JSON schema",
+                }
+            return {
+                "ok": False,
+                "fallback": False,
+                "error": f"Shopify products.json page {page_num} returned invalid JSON schema",
+            }
+
+        batch = pj_data["products"]
+        if not batch:
+            break
+        for product in batch:
+            if not isinstance(product, dict):
+                continue
+            handle_key = str(product.get("handle") or "").strip().lower()
+            if not handle_key or handle_key in seen:
+                continue
+            seen.add(handle_key)
+            products.append(product)
+        if len(batch) < 250:
+            break
+
+    if not products:
+        return {
+            "ok": False,
+            "fallback": True,
+            "error": "Direct HTTP Shopify products.json returned 0 items",
+        }
+
+    items = _transform_shopify_products(
+        products,
+        collection_handle=collection_handle,
+        origin=origin,
+        currency_prefix=currency_prefix,
+        limit=limit,
+    )
+    return {"ok": True, "items": items, "transport": "http"}
+
+
 def scrape_all_targets(
     config: Dict[str, Any],
     browser_launcher: Optional[Callable[[], Any]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     extractors: Optional[Dict[str, Callable[[Any, Dict[str, Any]], List[Dict[str, Any]]]]] = None,
     attempt_runner: Optional[Callable[[Dict[str, Any], Dict[str, Any], float], Dict[str, Any]]] = None,
+    http_fetcher: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Scrape every configured target with retries and per-target error isolation."""
+    """Scrape every configured target via HTTP fast-path (when enabled) or Playwright fallback."""
     sites_cfg: Dict[str, Any] = config.get("sites") or {}
     targets: List[Dict[str, Any]] = config.get("targets") or []
     max_retries = max(0, int(config.get("max_retries", 1)))
@@ -1156,8 +1506,10 @@ def scrape_all_targets(
     )
     extractor_map = extractors if extractors is not None else SITE_EXTRACTORS
     use_in_process = (browser_launcher is not None or extractors is not None) and attempt_runner is None
+    default_http_enabled = browser_launcher is None and extractors is None and attempt_runner is None
     launcher = browser_launcher if browser_launcher is not None else _default_browser_launcher
     active_runner = attempt_runner if attempt_runner is not None else _run_target_attempt_subprocess
+    active_http_fetcher = http_fetcher if http_fetcher is not None else _scrape_shopify_http_target
 
     results: Dict[str, Dict[str, Any]] = {}
 
@@ -1178,57 +1530,91 @@ def scrape_all_targets(
         locale = str(site_cfg.get("locale") or DEFAULT_LOCALE).strip() or DEFAULT_LOCALE
 
         started = time.monotonic()
-        if use_in_process:
-            # Fresh browser per target so a Chromium crash on one site can never
-            # take down the remaining targets.
-            try:
-                with launcher() as browser:
-                    context = browser.new_context(
-                        user_agent=_default_user_agent(),
-                        viewport=DEFAULT_VIEWPORT,
-                        locale=locale,
-                    )
-                    if hasattr(context, "set_default_timeout"):
-                        context.set_default_timeout(DEFAULT_TIMEOUT_MS)
-                    try:
-                        result = _scrape_single_target(
-                            context=context,
-                            target_cfg=target_cfg,
-                            site_cfg=site_cfg,
-                            extractor=extractor,
-                            max_retries=max_retries,
-                            retry_wait_seconds=retry_wait_seconds,
-                            sleep_fn=sleep_fn,
-                            target_id=target_id,
-                        )
-                    finally:
-                        try:
-                            context.close()
-                        except Exception:
-                            pass
-            except Exception as exc:
-                result = {"ok": False, "error": f"Browser failure: {exc}"}
-        else:
-            attempts = max_retries + 1
-            last_error = "Unknown scrape error"
-            result = {"ok": False, "error": last_error}
+        attempts = max_retries + 1
+        site_allows_http = site_cfg.get("http_fast_path") is not False
+        try_http = site_allows_http and (
+            http_fetcher is not None or (default_http_enabled and site_id in SHOPIFY_HTTP_SITES)
+        )
+
+        need_playwright = not try_http
+        transport = "playwright"
+        result: Dict[str, Any] = {"ok": False, "error": "Unknown scrape error"}
+
+        if try_http:
+            last_http_error = "Unknown HTTP scrape error"
             for attempt in range(attempts):
-                attempt_res = active_runner(target_cfg, site_cfg, attempt_timeout_seconds)
-                if attempt_res.get("ok"):
-                    result = attempt_res
+                http_res = active_http_fetcher(target_cfg, site_cfg)
+                if http_res.get("ok"):
+                    result = {"ok": True, "items": http_res.get("items") or []}
+                    transport = str(http_res.get("transport") or "http")
+                    need_playwright = False
                     break
-                last_error = str(attempt_res.get("error") or "Unknown scrape error")
+                last_http_error = str(http_res.get("error") or "Unknown HTTP scrape error")
+                if http_res.get("fallback"):
+                    print(f"[scrape-http] {target_id}: {last_http_error}; falling back to Playwright")
+                    need_playwright = True
+                    transport = "playwright-fallback"
+                    break
                 if attempt < attempts - 1 and retry_wait_seconds > 0:
                     sleep_fn(retry_wait_seconds)
             else:
-                result = {"ok": False, "error": f"{last_error} (after {attempts} attempt(s))"}
+                result = {"ok": False, "error": f"{last_http_error} (after {attempts} attempt(s))"}
+                need_playwright = False
+
+        if need_playwright:
+            if use_in_process:
+                # Fresh browser per target so a Chromium crash on one site can never
+                # take down the remaining targets.
+                try:
+                    with launcher() as browser:
+                        context = browser.new_context(
+                            user_agent=_default_user_agent(),
+                            viewport=DEFAULT_VIEWPORT,
+                            locale=locale,
+                        )
+                        if hasattr(context, "set_default_timeout"):
+                            context.set_default_timeout(DEFAULT_TIMEOUT_MS)
+                        try:
+                            result = _scrape_single_target(
+                                context=context,
+                                target_cfg=target_cfg,
+                                site_cfg=site_cfg,
+                                extractor=extractor,
+                                max_retries=max_retries,
+                                retry_wait_seconds=retry_wait_seconds,
+                                sleep_fn=sleep_fn,
+                                target_id=target_id,
+                            )
+                        finally:
+                            try:
+                                context.close()
+                            except Exception:
+                                pass
+                except Exception as exc:
+                    result = {"ok": False, "error": f"Browser failure: {exc}"}
+            else:
+                last_error = "Unknown scrape error"
+                result = {"ok": False, "error": last_error}
+                for attempt in range(attempts):
+                    attempt_res = active_runner(target_cfg, site_cfg, attempt_timeout_seconds)
+                    if attempt_res.get("ok"):
+                        result = attempt_res
+                        break
+                    last_error = str(attempt_res.get("error") or "Unknown scrape error")
+                    if attempt < attempts - 1 and retry_wait_seconds > 0:
+                        sleep_fn(retry_wait_seconds)
+                else:
+                    result = {"ok": False, "error": f"{last_error} (after {attempts} attempt(s))"}
 
         results[target_id] = result
         elapsed = time.monotonic() - started
         if result.get("ok"):
             items = result.get("items") or []
             first_title = str(items[0].get("title") or "") if items else ""
-            print(f"[scrape] {target_id}: ok, {len(items)} items in {elapsed:.1f}s (sample: {first_title!r})")
+            print(
+                f"[scrape] {target_id}: ok ({transport}), {len(items)} items in {elapsed:.1f}s "
+                f"(sample: {first_title!r})"
+            )
         else:
             print(f"[scrape] {target_id}: FAILED in {elapsed:.1f}s: {str(result.get('error'))[:300]}")
 
