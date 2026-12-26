@@ -61,9 +61,9 @@ variable "discord_notify_on_no_change" {
 }
 
 variable "discord_error_threshold" {
-  description = "Consecutive failures per target before sending an error alert (1 = alert immediately on any failure)."
+  description = "Consecutive failures per target before sending an error alert (2 = ignore single-run transient blips, alert on 2nd consecutive failure)."
   type        = number
-  default     = 1
+  default     = 2
 }
 
 variable "discord_error_repeat_interval" {

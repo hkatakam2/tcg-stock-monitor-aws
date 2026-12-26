@@ -68,7 +68,7 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
    Discord notification controls in `infra/terraform.tfvars`:
    - `discord_ops_webhook_url = ""` — optional separate webhook for scraper errors, crashes, and hourly heartbeats (when empty, everything goes to `discord_webhook_url`). Later, point `discord_webhook_url` at your boss's `#stock-alerts` channel (stock cards only) and `discord_ops_webhook_url` at your private `#monitor-ops` channel.
    - `discord_notify_on_no_change = true` — sends a compact gray hourly heartbeat when a run completes with no stock changes (set `false` later for quiet boss mode).
-   - `discord_error_threshold = 1` — alert immediately on any target scraper failure (increase to `3` to ignore transient blips).
+   - `discord_error_threshold = 2` — ignore single-run transient blips and alert on the 2nd consecutive failure (set to `1` for immediate alerts or `3` for stricter filtering).
    - `discord_error_repeat_interval = 6` — repeat reminder interval (hours) while a target keeps failing.
 
    Optional schedule/target controls:

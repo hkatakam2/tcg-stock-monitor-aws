@@ -844,6 +844,84 @@ class HandlerTests(unittest.TestCase):
             self.assertEqual(cli_payload["notification"]["stock"]["reason"], "dry_run")
             self.assertEqual(len(cli_payload["notification"]["stock"]["payload_preview"]), 1)
 
+    def test_error_threshold_default_and_overrides(self) -> None:
+        fake_result = {
+            "run_at": "2026-12-26T00:00:00Z",
+            "summary": {},
+            "alerts": {},
+            "targets": {},
+            "errors": [],
+            "notification": {"sent": False, "reason": "no_actionable_alerts"},
+        }
+
+        # Default lambda_handler threshold is 2 when env var and event key are absent.
+        clean_env = {"STATE_BACKEND": "local"}
+        with (
+            patch.dict(os.environ, clean_env, clear=False),
+            patch.object(handler, "run_monitor", return_value=fake_result) as mock_run,
+            patch.object(sys, "stdout", io.StringIO()),
+        ):
+            os.environ.pop("DISCORD_ERROR_THRESHOLD", None)
+            handler.lambda_handler({}, None)
+        self.assertEqual(mock_run.call_args.kwargs["error_threshold"], 2)
+
+        # Env var overrides default; event overrides env var.
+        with (
+            patch.dict(os.environ, {**clean_env, "DISCORD_ERROR_THRESHOLD": "3"}, clear=False),
+            patch.object(handler, "run_monitor", return_value=fake_result) as mock_run,
+            patch.object(sys, "stdout", io.StringIO()),
+        ):
+            handler.lambda_handler({}, None)
+            self.assertEqual(mock_run.call_args.kwargs["error_threshold"], 3)
+            handler.lambda_handler({"error_threshold": 1}, None)
+            self.assertEqual(mock_run.call_args.kwargs["error_threshold"], 1)
+
+        # CLI arg parser defaults to 2 and allows explicit override.
+        with patch.dict(os.environ, clean_env, clear=False):
+            os.environ.pop("DISCORD_ERROR_THRESHOLD", None)
+            self.assertEqual(handler.build_arg_parser().parse_args([]).error_threshold, 2)
+            self.assertEqual(handler.build_arg_parser().parse_args(["--error-threshold", "4"]).error_threshold, 4)
+
+        # End-to-end: quiet on 1st failure, alerts on 2nd consecutive failure with threshold=2.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cfg_path = self._write_config(str(root / "cfg"))
+            store = handler.LocalStateStore(state_dir=root / "state")
+            sent: List[Dict[str, Any]] = []
+
+            def record_notify(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+                sent.append({"url": url, "payload": payload})
+                return {"sent": True, "status": 204}
+
+            fail_scrape = {"targets": {"mtg_all": {"ok": False, "error": "Timeout"}}}
+            res1 = handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/boss",
+                ops_webhook_url="https://discord.com/api/webhooks/2/ops",
+                error_threshold=2,
+                scrape_fn=lambda _: fail_scrape,
+                notify_fn=record_notify,
+            )
+            self.assertFalse(res1["notification"]["sent"])
+            self.assertEqual(sent, [])
+            health1 = json.loads((root / "state" / "run_health.json").read_text(encoding="utf-8"))
+            self.assertEqual(health1["targets"]["mtg_all"]["consecutive_errors"], 1)
+
+            res2 = handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/boss",
+                ops_webhook_url="https://discord.com/api/webhooks/2/ops",
+                error_threshold=2,
+                scrape_fn=lambda _: fail_scrape,
+                notify_fn=record_notify,
+            )
+            self.assertTrue(res2["notification"]["sent"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["url"], "https://discord.com/api/webhooks/2/ops")
+            self.assertIn("(2x)", sent[0]["payload"]["embeds"][0]["fields"][0]["value"])
+
 
 if __name__ == "__main__":
     unittest.main()
