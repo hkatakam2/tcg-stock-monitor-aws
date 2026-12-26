@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 from typing import Any, Dict, Iterator, List
 import unittest
 from unittest.mock import patch
@@ -22,6 +23,7 @@ class _FakePage:
         self.waited_selectors: List[str] = []
         self.waited_functions: List[str] = []
         self.evaluated_scripts: List[str] = []
+        self.evaluated_args: List[Any] = []
         self.event_handlers: Dict[str, Any] = {}
         self.closed = False
 
@@ -44,6 +46,7 @@ class _FakePage:
 
     def evaluate(self, script: str, arg: Any = None) -> Any:
         self.evaluated_scripts.append(script)
+        self.evaluated_args.append(arg)
         if script == scraper._DIAG_JS:
             return {"selector_total": 3, "selector_visible": 0, "body_snippet": "Just a moment..."}
         return [{"title": "Sample", "url": "/products/sample", "price": "$10.00", "availability": "In Stock"}]
@@ -202,10 +205,8 @@ class ScraperTests(unittest.TestCase):
         items = scraper.extract_laytongaming(
             lg_page, {"item_selector": "#Collection ul.grid--view-items > li.grid__item--collection-template"}
         )
-        self.assertEqual(
-            lg_page.waited_selectors,
-            ["#Collection ul.grid--view-items > li.grid__item--collection-template"],
-        )
+        self.assertEqual(lg_page.waited_selectors, [])
+        self.assertTrue(lg_page.evaluated_args[0]["_json_only"])
         self.assertEqual(len(items), 1)
         for js_src in (scraper._HOBBIESVILLE_JS, scraper._LAYTONGAMING_JS):
             for key in ("compare_at_price", "image_url", "variant_id", "is_preorder"):
@@ -480,6 +481,130 @@ class ScraperTests(unittest.TestCase):
             with self.subTest(site=site_id):
                 self.assertEqual(site_cfg.get("currency"), "USD")
                 self.assertEqual(site_cfg.get("currency_prefix"), "$")
+
+    def test_extract_laytongaming_falls_back_to_dom_selector_when_json_unavailable(self) -> None:
+        class _DomFallbackPage(_FakePage):
+            def evaluate(self, script: str, arg: Any = None) -> Any:
+                self.evaluated_scripts.append(script)
+                self.evaluated_args.append(arg)
+                if isinstance(arg, dict) and arg.get("_json_only"):
+                    return None
+                if isinstance(arg, dict) and arg.get("_dom_only"):
+                    return [{"title": "DOM Box", "url": "/products/dom-box", "price": "$99.00"}]
+                return []
+
+        page = _DomFallbackPage()
+        selector = "#Collection ul.grid--view-items > li.grid__item--collection-template"
+        items = scraper.extract_laytongaming(page, {"item_selector": selector})
+        self.assertEqual(page.waited_selectors, [selector])
+        self.assertEqual(len(page.evaluated_args), 2)
+        self.assertTrue(page.evaluated_args[0]["_json_only"])
+        self.assertTrue(page.evaluated_args[1]["_dom_only"])
+        self.assertEqual(items, [{"title": "DOM Box", "url": "/products/dom-box", "price": "$99.00"}])
+
+    def test_worker_persists_result_before_teardown_hang(self) -> None:
+        class _HangingContext(_FakeContext):
+            def close(self) -> None:
+                time.sleep(5)
+
+        class _HangingBrowser(_FakeBrowser):
+            def new_context(self, user_agent: str = "", viewport: Any = None, locale: str = "") -> _FakeContext:
+                ctx = _HangingContext()
+                self.contexts.append(ctx)
+                self.context_options.append(
+                    {"user_agent": user_agent, "viewport": viewport, "locale": locale}
+                )
+                return ctx
+
+        browser = _HangingBrowser()
+        worker_input = json.dumps(
+            {
+                "target_cfg": {
+                    "id": "pokemon_online",
+                    "site": "laytongaming",
+                    "url": "https://laytongaming.com/collections/pokemon-online?sort_by=created-descending",
+                },
+                "site_cfg": {"currency": "USD", "currency_prefix": "$"},
+            }
+        )
+        ok_extractor = lambda page, site_cfg: [
+            {"title": "ETB", "url": "/products/etb", "price": "$50.00", "availability": "In Stock"}
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result_file = Path(tmpdir) / "result.json"
+            stage_file = Path(tmpdir) / "stage.json"
+            started = time.monotonic()
+            with (
+                patch.object(sys, "stdin", io.StringIO(worker_input)),
+                patch.object(scraper, "_default_browser_launcher", self._launcher(browser)),
+                patch.dict(scraper.SITE_EXTRACTORS, {"laytongaming": ok_extractor}, clear=False),
+                patch.object(sys, "stdout", io.StringIO()),
+            ):
+                rc = scraper._run_single_target_worker_cli(
+                    str(result_file),
+                    stage_file=str(stage_file),
+                    teardown_timeout_seconds=1,
+                )
+            elapsed = time.monotonic() - started
+            self.assertEqual(rc, 0)
+            self.assertLess(elapsed, 3.0)
+            payload = json.loads(result_file.read_text(encoding="utf-8"))
+            stage_info = json.loads(stage_file.read_text(encoding="utf-8"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["items"][0]["title"], "ETB")
+        self.assertEqual(stage_info["stage"], "done")
+
+    def test_run_target_attempt_subprocess_recovers_persisted_result_on_teardown_timeout(self) -> None:
+        script = (
+            "import json, os, pathlib, time; "
+            "pathlib.Path(os.environ['TCG_SCRAPE_STAGE_FILE']).write_text("
+            "json.dumps({'stage': 'close_context', 'elapsed_s': 0.1, "
+            "'history': [{'stage': 'close_context', 'elapsed_s': 0.1}]})); "
+            "pathlib.Path(os.environ['TCG_SCRAPE_RESULT_FILE']).write_text("
+            "json.dumps({'ok': True, 'items': [{'title': 'Saved Box', 'url': '/products/saved'}]})); "
+            "time.sleep(30)"
+        )
+        stdout = io.StringIO()
+        with patch.object(sys, "stdout", stdout):
+            res = scraper._run_target_attempt_subprocess(
+                {"id": "pokemon_online", "site": "laytongaming", "url": "https://laytongaming.com"},
+                {},
+                timeout_seconds=0.5,
+                worker_args=["-c", script],
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["items"][0]["title"], "Saved Box")
+        self.assertIn("[scrape-warn]", stdout.getvalue())
+        self.assertIn("close_context", stdout.getvalue())
+
+    def test_run_target_attempt_subprocess_logs_stage_diag_on_timeout(self) -> None:
+        script = (
+            "import json, os, pathlib, time; "
+            "pathlib.Path(os.environ['TCG_SCRAPE_STAGE_FILE']).write_text("
+            "json.dumps({'stage': 'goto', 'elapsed_s': 0.05, "
+            "'history': [{'stage': 'goto', 'elapsed_s': 0.05}]})); "
+            "time.sleep(30)"
+        )
+        stdout = io.StringIO()
+        with patch.object(sys, "stdout", stdout):
+            res = scraper._run_target_attempt_subprocess(
+                {"id": "magic_online", "site": "laytongaming", "url": "https://laytongaming.com"},
+                {},
+                timeout_seconds=0.5,
+                worker_args=["-c", script],
+            )
+        self.assertFalse(res["ok"])
+        self.assertIn("stuck at stage: goto", res["error"])
+        diag_lines = [line for line in stdout.getvalue().splitlines() if line.startswith("[scrape-diag]")]
+        self.assertEqual(len(diag_lines), 1)
+        payload = json.loads(diag_lines[0].split(": ", 1)[1])
+        self.assertEqual(payload["stage"], "goto")
+        self.assertEqual(payload["stage_history"], [{"stage": "goto", "elapsed_s": 0.05}])
+
+    def test_targets_json_has_no_srsltid_tracking_params(self) -> None:
+        targets_path = Path(__file__).resolve().parent.parent / "targets.json"
+        raw = targets_path.read_text(encoding="utf-8")
+        self.assertNotIn("srsltid=", raw)
 
 
 if __name__ == "__main__":

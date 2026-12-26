@@ -42,6 +42,7 @@ DEFAULT_LOCALE = "en-US"
 DEFAULT_TIMEOUT_MS = 30_000
 DEFAULT_FETCH_TIMEOUT_MS = 20_000
 DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 60
+DEFAULT_TEARDOWN_TIMEOUT_SECONDS = 5
 
 
 def _apply_url_currency(url: str, currency: Optional[str]) -> str:
@@ -336,7 +337,7 @@ async (cfg) => {
     return best;
   };
 
-  if (pathMatch && typeof fetch === "function") {
+  if (!cfg._dom_only && pathMatch && typeof fetch === "function") {
     const fetchTimeoutMs = Math.max(1000, Number(cfg.fetch_timeout_ms || 20000));
     const fetchWithTimeout = async (url, timeoutMs = fetchTimeoutMs) => {
       const controller = new AbortController();
@@ -462,6 +463,10 @@ async (cfg) => {
     }
   }
 
+  if (cfg._json_only) {
+    return null;
+  }
+
   if (targetCurrency && pageCurrency && pageCurrency !== targetCurrency) {
     throw new Error(`Expected currency ${targetCurrency}, got ${pageCurrency}`);
   }
@@ -571,14 +576,20 @@ def extract_hobbiesville(page: Any, site_cfg: Dict[str, Any]) -> List[Dict[str, 
 
 
 def extract_laytongaming(page: Any, site_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Wait for Layton Gaming Shopify collection grid items and extract rows."""
+    """Extract Layton Gaming via products.json first, falling back to DOM grid selector only if needed."""
+    json_cfg = {**site_cfg, "_json_only": True}
+    items = page.evaluate(_LAYTONGAMING_JS, json_cfg)
+    if isinstance(items, list) and items:
+        return list(items)
+
     item_selector = str(
         site_cfg.get("item_selector")
         or "#Collection ul.grid--view-items > li.grid__item--collection-template"
     )
     page.wait_for_selector(item_selector, timeout=DEFAULT_TIMEOUT_MS)
-    items = page.evaluate(_LAYTONGAMING_JS, site_cfg)
-    return list(items) if isinstance(items, list) else []
+    dom_cfg = {**site_cfg, "_dom_only": True}
+    fallback_items = page.evaluate(_LAYTONGAMING_JS, dom_cfg)
+    return list(fallback_items) if isinstance(fallback_items, list) else []
 
 
 SITE_EXTRACTORS: Dict[str, Callable[[Any, Dict[str, Any]], List[Dict[str, Any]]]] = {
@@ -707,6 +718,93 @@ def _collect_page_diagnostics(
     return diag
 
 
+class _TeardownTimeout(Exception):
+    """Raised via SIGALRM when browser teardown stalls after result persistence."""
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    """Atomically write JSON via temp file, fsync, and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            json.dump(payload, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, str(path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+class _StageTracker:
+    """Tracks per-stage progress and persists it for parent watchdog diagnostics."""
+
+    def __init__(self, stage_file: Optional[str] = None) -> None:
+        self.stage_path = Path(stage_file) if stage_file else None
+        self.started = time.monotonic()
+        self.current_stage = "init"
+        self.history: List[Dict[str, Any]] = []
+
+    def mark(self, stage: str) -> None:
+        self.current_stage = stage
+        elapsed_s = round(time.monotonic() - self.started, 2)
+        self.history.append({"stage": stage, "elapsed_s": elapsed_s})
+        if self.stage_path is None:
+            return
+        try:
+            _atomic_write_json(
+                self.stage_path,
+                {
+                    "stage": stage,
+                    "elapsed_s": elapsed_s,
+                    "history": self.history,
+                },
+            )
+        except OSError:
+            pass
+
+
+def _read_stage_info(stage_path: str) -> Dict[str, Any]:
+    """Safely read stage metadata written by a worker subprocess."""
+    try:
+        if stage_path and os.path.exists(stage_path):
+            raw = Path(stage_path).read_text(encoding="utf-8").strip()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def _read_result_file(result_path: str) -> Optional[Dict[str, Any]]:
+    """Safely read a persisted JSON worker result dict containing 'ok'."""
+    try:
+        if result_path and os.path.exists(result_path):
+            raw = Path(result_path).read_text(encoding="utf-8").strip()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and "ok" in parsed:
+                    return parsed
+    except (OSError, json.JSONDecodeError):
+        pass
+    return None
+
+
 def _scrape_single_target(
     context: Any,
     target_cfg: Dict[str, Any],
@@ -716,10 +814,15 @@ def _scrape_single_target(
     retry_wait_seconds: float,
     sleep_fn: Callable[[float], None] = time.sleep,
     target_id: str = "",
+    on_stage: Optional[Callable[[str], None]] = None,
+    on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     url = str(target_cfg.get("url") or "").strip()
     if not url:
-        return {"ok": False, "error": "Missing target URL"}
+        fail_res: Dict[str, Any] = {"ok": False, "error": "Missing target URL"}
+        if on_result is not None:
+            on_result(fail_res)
+        return fail_res
 
     label = target_id or str(target_cfg.get("id") or "unknown")
     last_error = "Unknown scrape error"
@@ -731,6 +834,8 @@ def _scrape_single_target(
         http_errors: List[Dict[str, Any]] = []
         failed_requests: List[Dict[str, Any]] = []
         try:
+            if on_stage is not None:
+                on_stage("new_page")
             page = context.new_page()
             if hasattr(page, "on"):
                 def _on_response(resp: Any, _errs: List[Dict[str, Any]] = http_errors) -> None:
@@ -758,8 +863,12 @@ def _scrape_single_target(
                 page.on("requestfailed", _on_request_failed)
 
             nav_url = _apply_url_currency(url, site_cfg.get("currency"))
+            if on_stage is not None:
+                on_stage("goto")
             resp = page.goto(nav_url, wait_until="domcontentloaded", timeout=DEFAULT_TIMEOUT_MS)
             http_status = getattr(resp, "status", None) if resp is not None else None
+            if on_stage is not None:
+                on_stage("extract")
             items = extractor(page, site_cfg)
             if not items:
                 last_error = "Scrape returned 0 items"
@@ -770,7 +879,10 @@ def _scrape_single_target(
                     f"{json.dumps(diag, ensure_ascii=False)}"
                 )
             else:
-                return {"ok": True, "items": items}
+                ok_res: Dict[str, Any] = {"ok": True, "items": items}
+                if on_result is not None:
+                    on_result(ok_res)
+                return ok_res
         except Exception as exc:
             last_error = str(exc)
             if page is not None:
@@ -782,15 +894,22 @@ def _scrape_single_target(
                 )
         finally:
             if page is not None:
+                if on_stage is not None:
+                    on_stage("close_page")
                 try:
                     page.close()
+                except _TeardownTimeout:
+                    raise
                 except Exception:
                     pass
 
         if attempt < attempts - 1 and retry_wait_seconds > 0:
             sleep_fn(retry_wait_seconds)
 
-    return {"ok": False, "error": f"{last_error} (after {attempts} attempt(s))"}
+    fail_res = {"ok": False, "error": f"{last_error} (after {attempts} attempt(s))"}
+    if on_result is not None:
+        on_result(fail_res)
+    return fail_res
 
 
 def _run_target_attempt_subprocess(
@@ -804,19 +923,41 @@ def _run_target_attempt_subprocess(
     tmp = tempfile.NamedTemporaryFile(prefix="tcg-scrape-", suffix=".json", delete=False)
     result_path = tmp.name
     tmp.close()
+    stage_tmp = tempfile.NamedTemporaryFile(prefix="tcg-scrape-stage-", suffix=".json", delete=False)
+    stage_path = stage_tmp.name
+    stage_tmp.close()
 
+    label = str(target_cfg.get("id") or "unknown")
     cmd = [python_bin or sys.executable]
     if worker_args is not None:
         cmd.extend(worker_args)
     else:
-        cmd.extend(["-m", "src.scraper", "--single-target-worker", "--result-file", result_path])
+        cmd.extend(
+            [
+                "-m",
+                "src.scraper",
+                "--single-target-worker",
+                "--result-file",
+                result_path,
+                "--stage-file",
+                stage_path,
+            ]
+        )
 
+    env = {
+        **os.environ,
+        "TCG_SCRAPE_RESULT_FILE": result_path,
+        "TCG_SCRAPE_STAGE_FILE": stage_path,
+    }
     payload = json.dumps({"target_cfg": target_cfg, "site_cfg": site_cfg}).encode("utf-8")
     proc: Optional[subprocess.Popen[bytes]] = None
+    parsed_result: Optional[Dict[str, Any]] = None
+    stage_info: Dict[str, Any] = {}
     try:
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
+            env=env,
             start_new_session=True,
         )
         proc.communicate(input=payload, timeout=timeout_seconds)
@@ -833,6 +974,26 @@ def _run_target_attempt_subprocess(
                 proc.wait(timeout=5)
             except Exception:
                 pass
+        stage_info = _read_stage_info(stage_path)
+        stage_name = str(stage_info.get("stage") or "").strip()
+        persisted = _read_result_file(result_path)
+        if persisted is not None and persisted.get("ok") is True:
+            print(
+                f"[scrape-warn] {label}: worker timed out after {int(timeout_seconds)}s "
+                f"during teardown (stage={stage_name or 'unknown'}) after persisting result; using saved result"
+            )
+            return persisted
+        diag = {
+            "error": f"Target scrape timed out after {int(timeout_seconds)}s",
+            "stage": stage_name or "unknown",
+            "stage_history": stage_info.get("history") or [],
+        }
+        print(f"[scrape-diag] {label} watchdog_timeout={int(timeout_seconds)}s: {json.dumps(diag, ensure_ascii=False)}")
+        if stage_name:
+            return {
+                "ok": False,
+                "error": f"Target scrape timed out after {int(timeout_seconds)}s (stuck at stage: {stage_name})",
+            }
         return {"ok": False, "error": f"Target scrape timed out after {int(timeout_seconds)}s"}
     except Exception as exc:
         if proc is not None and proc.poll() is None:
@@ -842,76 +1003,139 @@ def _run_target_attempt_subprocess(
                 pass
         return {"ok": False, "error": f"Scraper worker error: {exc}"}
     finally:
-        raw_result = ""
-        try:
-            if os.path.exists(result_path):
-                raw_result = Path(result_path).read_text(encoding="utf-8").strip()
-        except OSError:
-            raw_result = ""
-        try:
-            os.unlink(result_path)
-        except OSError:
-            pass
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        parsed_result = _read_result_file(result_path)
+        for path in (result_path, stage_path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
-    if raw_result:
-        try:
-            parsed = json.loads(raw_result)
-            if isinstance(parsed, dict) and "ok" in parsed:
-                return parsed
-        except json.JSONDecodeError:
-            pass
+    if parsed_result is not None:
+        return parsed_result
 
     rc = proc.returncode if proc is not None else -1
     return {"ok": False, "error": f"Scraper worker failed (exit {rc})"}
 
 
-def _run_single_target_worker_cli(result_file: str) -> int:
+def _run_single_target_worker_cli(
+    result_file: str,
+    stage_file: str = "",
+    teardown_timeout_seconds: float = DEFAULT_TEARDOWN_TIMEOUT_SECONDS,
+) -> int:
     """Internal subprocess worker that runs a single scrape attempt and writes JSON result."""
+    tracker = _StageTracker(stage_file or None)
+    tracker.mark("read_input")
     raw_input = sys.stdin.read()
     data = json.loads(raw_input) if raw_input.strip() else {}
     target_cfg = data.get("target_cfg") if isinstance(data, dict) else {}
     site_cfg = data.get("site_cfg") if isinstance(data, dict) else {}
-    if not isinstance(target_cfg, dict) or not isinstance(site_cfg, dict):
-        result: Dict[str, Any] = {"ok": False, "error": "Invalid worker payload"}
-    else:
-        target_id = str(target_cfg.get("id") or "").strip()
-        site_id = str(target_cfg.get("site") or "").strip()
-        extractor = SITE_EXTRACTORS.get(site_id)
-        if extractor is None:
-            result = {"ok": False, "error": f"Unknown site extractor: {site_id!r}"}
-        else:
-            effective_site_cfg = dict(site_cfg)
-            effective_site_cfg.setdefault("fetch_timeout_ms", DEFAULT_FETCH_TIMEOUT_MS)
-            locale = str(effective_site_cfg.get("locale") or DEFAULT_LOCALE).strip() or DEFAULT_LOCALE
-            try:
-                with _default_browser_launcher() as browser:
-                    context = browser.new_context(
-                        user_agent=_default_user_agent(),
-                        viewport=DEFAULT_VIEWPORT,
-                        locale=locale,
-                    )
-                    if hasattr(context, "set_default_timeout"):
-                        context.set_default_timeout(DEFAULT_TIMEOUT_MS)
-                    try:
-                        result = _scrape_single_target(
-                            context=context,
-                            target_cfg=target_cfg,
-                            site_cfg=effective_site_cfg,
-                            extractor=extractor,
-                            max_retries=0,
-                            retry_wait_seconds=0,
-                            target_id=target_id,
-                        )
-                    finally:
-                        try:
-                            context.close()
-                        except Exception:
-                            pass
-            except Exception as exc:
-                result = {"ok": False, "error": f"Browser failure: {exc}"}
-
     out_path = Path(result_file)
-    out_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+
+    persisted = False
+    persisted_result: Optional[Dict[str, Any]] = None
+    has_sigalrm = hasattr(signal, "SIGALRM") and teardown_timeout_seconds > 0
+    prev_handler: Any = None
+    alarm_armed = False
+
+    def _on_alarm(_signum: int, _frame: Any) -> None:
+        raise _TeardownTimeout(f"Browser teardown exceeded {teardown_timeout_seconds}s")
+
+    def _arm_teardown_alarm() -> None:
+        nonlocal alarm_armed
+        if has_sigalrm and not alarm_armed:
+            signal.alarm(max(1, int(round(teardown_timeout_seconds))))
+            alarm_armed = True
+
+    def _persist(payload: Dict[str, Any]) -> None:
+        nonlocal persisted, persisted_result
+        _atomic_write_json(out_path, payload)
+        persisted = True
+        persisted_result = payload
+        _arm_teardown_alarm()
+
+    if has_sigalrm:
+        prev_handler = signal.signal(signal.SIGALRM, _on_alarm)
+
+    target_id = str(target_cfg.get("id") or "").strip() if isinstance(target_cfg, dict) else ""
+    result: Dict[str, Any] = {"ok": False, "error": "Unknown worker error"}
+    try:
+        if not isinstance(target_cfg, dict) or not isinstance(site_cfg, dict):
+            result = {"ok": False, "error": "Invalid worker payload"}
+        else:
+            site_id = str(target_cfg.get("site") or "").strip()
+            extractor = SITE_EXTRACTORS.get(site_id)
+            if extractor is None:
+                result = {"ok": False, "error": f"Unknown site extractor: {site_id!r}"}
+            else:
+                effective_site_cfg = dict(site_cfg)
+                effective_site_cfg.setdefault("fetch_timeout_ms", DEFAULT_FETCH_TIMEOUT_MS)
+                locale = str(effective_site_cfg.get("locale") or DEFAULT_LOCALE).strip() or DEFAULT_LOCALE
+                teardown_timed_out = False
+                browser_cm: Any = None
+                try:
+                    tracker.mark("launch_browser")
+                    browser_cm = _default_browser_launcher()
+                    browser = browser_cm.__enter__()
+                    try:
+                        tracker.mark("new_context")
+                        context = browser.new_context(
+                            user_agent=_default_user_agent(),
+                            viewport=DEFAULT_VIEWPORT,
+                            locale=locale,
+                        )
+                        if hasattr(context, "set_default_timeout"):
+                            context.set_default_timeout(DEFAULT_TIMEOUT_MS)
+                        try:
+                            result = _scrape_single_target(
+                                context=context,
+                                target_cfg=target_cfg,
+                                site_cfg=effective_site_cfg,
+                                extractor=extractor,
+                                max_retries=0,
+                                retry_wait_seconds=0,
+                                target_id=target_id,
+                                on_stage=tracker.mark,
+                                on_result=_persist,
+                            )
+                        finally:
+                            tracker.mark("close_context")
+                            try:
+                                context.close()
+                            except _TeardownTimeout:
+                                teardown_timed_out = True
+                                raise
+                            except Exception:
+                                pass
+                    except _TeardownTimeout:
+                        teardown_timed_out = True
+                        raise
+                    finally:
+                        if not teardown_timed_out:
+                            tracker.mark("close_browser")
+                            browser_cm.__exit__(None, None, None)
+                except _TeardownTimeout:
+                    tracker.mark("teardown_timeout")
+                    print(
+                        f"[scrape-warn] {target_id or 'unknown'}: browser teardown timed out "
+                        f"at stage={tracker.current_stage}; returning persisted result"
+                    )
+                    if persisted_result is not None:
+                        result = persisted_result
+                except Exception as exc:
+                    result = {"ok": False, "error": f"Browser failure: {exc}"}
+    finally:
+        if has_sigalrm:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, prev_handler)
+
+    if not persisted:
+        _atomic_write_json(out_path, result)
+    tracker.mark("done")
     return 0
 
 
@@ -1015,11 +1239,12 @@ def _main() -> int:
     parser = argparse.ArgumentParser(description="Internal single-target Playwright scraper worker.")
     parser.add_argument("--single-target-worker", action="store_true")
     parser.add_argument("--result-file", default="")
+    parser.add_argument("--stage-file", default="")
     args = parser.parse_args()
     if args.single_target_worker:
         if not args.result_file:
             raise SystemExit("--result-file is required with --single-target-worker")
-        return _run_single_target_worker_cli(args.result_file)
+        return _run_single_target_worker_cli(args.result_file, stage_file=args.stage_file)
     parser.print_help()
     return 1
 

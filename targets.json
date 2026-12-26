@@ -53,14 +53,14 @@
       "site": "laytongaming",
       "name": "Layton Gaming — Magic Online",
       "state_file": "baselines/laytongaming-magic-online.json",
-      "url": "https://laytongaming.com/collections/magic-online?srsltid=AY6E960qd1QMx6HK2KcGSGMCk_9Dv5GMTLEC5yTp5YH0O-LHNr1V3TtB&sort_by=created-descending"
+      "url": "https://laytongaming.com/collections/magic-online?sort_by=created-descending"
     },
     {
       "id": "pokemon_online",
       "site": "laytongaming",
       "name": "Layton Gaming — Pokémon Online",
       "state_file": "baselines/laytongaming-pokemon-online.json",
-      "url": "https://laytongaming.com/collections/pokemon-online?srsltid=AY6E9617FjlCpKhKYXre1ctgaZkuZrSUmrDHEn3R6Dco8HSA1j9Y-cUW&sort_by=created-descending"
+      "url": "https://laytongaming.com/collections/pokemon-online?sort_by=created-descending"
     }
   ]
 }
