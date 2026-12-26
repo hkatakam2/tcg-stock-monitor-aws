@@ -1,0 +1,33 @@
+name: Chore / Infrastructure / Maintenance
+description: CI, Terraform, dependency, refactoring, or documentation task with acceptance criteria
+labels: ["chore"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary & Motivation
+      description: Describe the maintenance, CI, infrastructure, or documentation task and why it is needed.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance Criteria Checklist
+      description: Define concrete, testable criteria that must be checked off before merging to `main`.
+      value: |
+        - [ ] Scope is implemented cleanly on a short-lived temporary branch from `main`
+        - [ ] Relevant automated checks or tests are added/updated if applicable
+        - [ ] Local verification passes (`./scripts/check.sh`)
+        - [ ] Documentation is updated to reflect the change
+        - [ ] All GitHub Actions CI and PR Hygiene checks pass before merging to `main`
+    validations:
+      required: true
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Plan
+      description: Describe how you will verify this task (e.g., `./scripts/check.sh`, `terraform -chdir=infra plan`, CI workflow checks).
+    validations:
+      required: true

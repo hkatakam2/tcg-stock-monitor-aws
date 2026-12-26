@@ -1,0 +1,41 @@
+name: Bug Fix
+description: Report a bug or operational regression with reproduction steps and acceptance criteria
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: Clearly describe what is broken and its operational impact.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps / Logs
+      description: Provide steps to reproduce, relevant `[scrape-diag]` logs, or failing command output (redact secrets/webhooks).
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: Describe what should happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance Criteria Checklist
+      description: Define concrete criteria required to consider this bug fixed.
+      value: |
+        - [ ] Root cause is identified and fixed on a short-lived temporary branch from `main`
+        - [ ] Regression unit test is added covering the failure case
+        - [ ] Local verification passes (`./scripts/check.sh`)
+        - [ ] Operational behavior on `main` is preserved (no unintended side effects)
+        - [ ] All GitHub Actions CI and PR Hygiene checks pass before merging to `main`
+    validations:
+      required: true
