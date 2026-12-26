@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import http.cookiejar
 import io
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import time
 from typing import Any, Dict, Iterator, List
 import unittest
 from unittest.mock import patch
+import urllib.error
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src import scraper  # noqa: E402
@@ -605,6 +607,324 @@ class ScraperTests(unittest.TestCase):
         targets_path = Path(__file__).resolve().parent.parent / "targets.json"
         raw = targets_path.read_text(encoding="utf-8")
         self.assertNotIn("srsltid=", raw)
+
+    def _make_fake_http_opener(self, routes: Dict[str, Any]) -> Any:
+        class _FakeResp:
+            def __init__(self, payload: Any, status: int = 200) -> None:
+                self._body = json.dumps(payload).encode("utf-8")
+                self.status = status
+                self.headers: Dict[str, str] = {}
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class _FakeOpener:
+            def __init__(self) -> None:
+                self.urls: List[str] = []
+
+            def open(self, req: Any, timeout: float = 20.0) -> _FakeResp:
+                self.urls.append(req.full_url)
+                if req.full_url not in routes:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 404, "Not Found", None, io.BytesIO(b"missing")  # type: ignore[arg-type]
+                    )
+                entry = routes[req.full_url]
+                if isinstance(entry, Exception):
+                    raise entry
+                return _FakeResp(entry)
+
+        return _FakeOpener()
+
+    def test_shopify_http_paginates_dedupes_sorts_and_formats_metadata(self) -> None:
+        base = "https://www.hobbiesville.com"
+        page1_products = [
+            {
+                "handle": "rich-box",
+                "title": "Rich   MTG Box",
+                "created_at": "2026-12-20T12:00:00Z",
+                "product_type": "Booster Box",
+                "tags": ["Sealed", "Pre-Order"],
+                "featured_image": "//cdn.shopify.com/rich.jpg",
+                "variants": [
+                    {"id": 111, "title": "Default Title", "price": "199.99", "available": False},
+                    {"id": 222, "title": "Single Box", "price": "149.99", "compare_at_price": "179.99", "available": True},
+                    {"id": 333, "title": "Case", "price": "800.00", "available": True},
+                    {"id": 444, "title": "Bundle", "price": "200.00", "available": True},
+                    {"id": 555, "title": "Mini", "price": "160.00", "available": True},
+                    {"id": 666, "title": "Extra A", "price": "170.00", "available": True},
+                    {"id": 777, "title": "Extra B", "price": "180.00", "available": True},
+                    {"id": 888, "title": "single box", "price": "155.00", "available": True},
+                ],
+            },
+            {
+                "handle": "data-image-item",
+                "title": "Data Image Item",
+                "created_at": "2026-12-10T00:00:00Z",
+                "images": [{"src": "data:image/png;base64,abc"}, {"src": "/fallback.png"}],
+                "variants": [
+                    {"id": 999, "title": "Box", "price": "45.50", "available": False},
+                ],
+            },
+            *[
+                {
+                    "handle": f"filler-{i}",
+                    "title": f"Filler {i}",
+                    "created_at": "2026-11-01T00:00:00Z",
+                    "featured_image": "/assets/filler.jpg",
+                    "variants": [{"id": 1000 + i, "title": "Box", "price": "10.00", "available": True}],
+                }
+                for i in range(248)
+            ],
+        ]
+        page2_products = [
+            # Duplicate handle from page 1 should be skipped.
+            {
+                "handle": "RICH-BOX",
+                "title": "Duplicate Rich Box",
+                "created_at": "2026-12-30T00:00:00Z",
+                "variants": [{"id": 1, "price": "1.00", "available": True}],
+            },
+            {
+                "handle": "newest-item",
+                "title": "Newest Sold Out",
+                "created_at": "2026-12-25T00:00:00Z",
+                "featured_image": "/assets/new.jpg",
+                "variants": [{"id": 2000, "title": "Default Title", "price": "59.99", "available": False}],
+            },
+        ]
+        routes = {
+            f"{base}/cart.js?currency=USD": {"currency": "USD"},
+            f"{base}/collections/mtg/products.json?limit=250&page=1&currency=USD": {"products": page1_products},
+            f"{base}/collections/mtg/products.json?limit=250&page=2&currency=USD": {"products": page2_products},
+        }
+        opener = self._make_fake_http_opener(routes)
+        res = scraper._scrape_shopify_http_target(
+            {"id": "mtg_all", "site": "hobbiesville", "url": f"{base}/collections/mtg?sort_by=created-descending"},
+            {"currency": "USD", "currency_prefix": "$", "max_pages": 40, "limit": 3},
+            opener=opener,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["transport"], "http")
+        self.assertEqual(len(opener.urls), 3)
+        items = res["items"]
+        self.assertEqual(len(items), 3)
+
+        # Sorted descending by created_at (duplicate handle from page 2 ignored).
+        self.assertEqual(items[0]["title"], "Newest Sold Out")
+        self.assertEqual(items[0]["url"], "/collections/mtg/products/newest-item")
+        self.assertEqual(items[0]["price"], "$59.99")
+        self.assertEqual(items[0]["compare_at_price"], "")
+        self.assertEqual(items[0]["image_url"], f"{base}/assets/new.jpg")
+        self.assertEqual(items[0]["variant_id"], "")
+        self.assertEqual(items[0]["available_variants"], [])
+        self.assertEqual(items[0]["availability"], "Sold Out")
+
+        rich = items[1]
+        self.assertEqual(rich["title"], "Rich MTG Box")
+        self.assertEqual(rich["url"], "/collections/mtg/products/rich-box")
+        self.assertEqual(rich["price"], "from $149.99")
+        self.assertEqual(rich["compare_at_price"], "$179.99")
+        self.assertEqual(rich["image_url"], "https://cdn.shopify.com/rich.jpg")
+        self.assertEqual(rich["variant_id"], "222")
+        self.assertEqual(rich["available_variants"], ["Single Box", "Case", "Bundle", "Mini", "Extra A"])
+        self.assertEqual(rich["product_type"], "Booster Box")
+        self.assertTrue(rich["is_preorder"])
+        self.assertEqual(rich["availability"], "In Stock")
+
+        data_item = items[2]
+        self.assertEqual(data_item["image_url"], "")
+        self.assertEqual(data_item["availability"], "Sold Out")
+
+    def test_shopify_http_enforces_usd_currency_and_fails_loudly_on_mismatch(self) -> None:
+        base = "https://www.hobbiesville.com"
+        opener_cad = self._make_fake_http_opener(
+            {f"{base}/cart.js?currency=USD": {"currency": "CAD"}}
+        )
+        res_cad = scraper._scrape_shopify_http_target(
+            {"id": "mtg_all", "site": "hobbiesville", "url": f"{base}/collections/mtg"},
+            {"currency": "USD", "currency_prefix": "$"},
+            opener=opener_cad,
+        )
+        self.assertFalse(res_cad["ok"])
+        self.assertFalse(res_cad["fallback"])
+        self.assertIn("Expected currency USD, got CAD", res_cad["error"])
+
+        jar = http.cookiejar.CookieJar()
+        cookie = http.cookiejar.Cookie(
+            version=0,
+            name="cart_currency",
+            value="CAD",
+            port=None,
+            port_specified=False,
+            domain="www.hobbiesville.com",
+            domain_specified=True,
+            domain_initial_dot=False,
+            path="/",
+            path_specified=True,
+            secure=True,
+            expires=None,
+            discard=True,
+            comment=None,
+            comment_url=None,
+            rest={},
+            rfc2109=False,
+        )
+        jar.set_cookie(cookie)
+        opener_cookie = self._make_fake_http_opener(
+            {
+                f"{base}/cart.js?currency=USD": {"currency": "USD"},
+                f"{base}/collections/mtg/products.json?limit=250&page=1&currency=USD": {
+                    "products": [
+                        {
+                            "handle": "box",
+                            "title": "Box",
+                            "variants": [{"id": 1, "price": "10.00", "available": True}],
+                        }
+                    ]
+                },
+            }
+        )
+        res_cookie = scraper._scrape_shopify_http_target(
+            {"id": "mtg_all", "site": "hobbiesville", "url": f"{base}/collections/mtg"},
+            {"currency": "USD", "currency_prefix": "$"},
+            opener=opener_cookie,
+            cookie_jar=jar,
+        )
+        self.assertFalse(res_cookie["ok"])
+        self.assertFalse(res_cookie["fallback"])
+        self.assertIn("Expected currency USD, got CAD", res_cookie["error"])
+
+    def test_shopify_http_fails_loudly_on_page_gt_1_error(self) -> None:
+        base = "https://www.hobbiesville.com"
+        page1 = [
+            {
+                "handle": f"item-{i}",
+                "title": f"Item {i}",
+                "variants": [{"id": i, "price": "10.00", "available": True}],
+            }
+            for i in range(250)
+        ]
+        page2_err = urllib.error.HTTPError(
+            f"{base}/collections/mtg/products.json?limit=250&page=2&currency=USD",
+            500,
+            "Server Error",
+            None,  # type: ignore[arg-type]
+            io.BytesIO(b"boom"),
+        )
+        opener = self._make_fake_http_opener(
+            {
+                f"{base}/cart.js?currency=USD": {"currency": "USD"},
+                f"{base}/collections/mtg/products.json?limit=250&page=1&currency=USD": {"products": page1},
+                f"{base}/collections/mtg/products.json?limit=250&page=2&currency=USD": page2_err,
+            }
+        )
+        res = scraper._scrape_shopify_http_target(
+            {"id": "mtg_all", "site": "hobbiesville", "url": f"{base}/collections/mtg"},
+            {"currency": "USD", "currency_prefix": "$"},
+            opener=opener,
+        )
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["fallback"])
+        self.assertIn("page 2 failed", res["error"])
+
+        runner_calls = {"n": 0}
+
+        def fake_runner(t_cfg: Dict[str, Any], s_cfg: Dict[str, Any], timeout_s: float) -> Dict[str, Any]:
+            runner_calls["n"] += 1
+            return {"ok": True, "items": [{"title": "Should not run", "url": "/products/x"}]}
+
+        cfg = {
+            "max_retries": 0,
+            "retry_wait_seconds": 0,
+            "sites": {"hobbiesville": {"currency": "USD", "currency_prefix": "$"}},
+            "targets": [{"id": "mtg_all", "site": "hobbiesville", "url": f"{base}/collections/mtg"}],
+        }
+        all_res = scraper.scrape_all_targets(
+            cfg,
+            attempt_runner=fake_runner,
+            http_fetcher=lambda t_cfg, s_cfg: res,
+        )
+        self.assertFalse(all_res["targets"]["mtg_all"]["ok"])
+        self.assertIn("page 2 failed", all_res["targets"]["mtg_all"]["error"])
+        self.assertEqual(runner_calls["n"], 0)
+
+    def test_scrape_all_targets_uses_http_fast_path_without_launching_playwright(self) -> None:
+        runner_calls = {"n": 0}
+
+        def fake_runner(t_cfg: Dict[str, Any], s_cfg: Dict[str, Any], timeout_s: float) -> Dict[str, Any]:
+            runner_calls["n"] += 1
+            return {"ok": True, "items": [{"title": "PW", "url": "/products/pw"}]}
+
+        cfg = {
+            "max_retries": 0,
+            "retry_wait_seconds": 0,
+            "sites": {"hobbiesville": {"currency": "USD", "currency_prefix": "$"}},
+            "targets": [
+                {
+                    "id": "mtg_all",
+                    "site": "hobbiesville",
+                    "url": "https://www.hobbiesville.com/collections/magic-the-gathering",
+                }
+            ],
+        }
+        stdout = io.StringIO()
+        with patch.object(sys, "stdout", stdout):
+            res = scraper.scrape_all_targets(
+                cfg,
+                attempt_runner=fake_runner,
+                http_fetcher=lambda t_cfg, s_cfg: {
+                    "ok": True,
+                    "transport": "http",
+                    "items": [{"title": "HTTP Box", "url": "/products/http-box"}],
+                },
+            )
+        self.assertTrue(res["targets"]["mtg_all"]["ok"])
+        self.assertEqual(res["targets"]["mtg_all"]["items"][0]["title"], "HTTP Box")
+        self.assertEqual(runner_calls["n"], 0)
+        self.assertIn("ok (http)", stdout.getvalue())
+
+    def test_scrape_all_targets_falls_back_to_playwright_on_http_block(self) -> None:
+        runner_calls = {"n": 0}
+
+        def fake_runner(t_cfg: Dict[str, Any], s_cfg: Dict[str, Any], timeout_s: float) -> Dict[str, Any]:
+            runner_calls["n"] += 1
+            return {"ok": True, "items": [{"title": "PW Box", "url": "/products/pw-box"}]}
+
+        cfg = {
+            "max_retries": 1,
+            "retry_wait_seconds": 0,
+            "sites": {"laytongaming": {"currency": "USD", "currency_prefix": "$"}},
+            "targets": [
+                {
+                    "id": "pokemon_online",
+                    "site": "laytongaming",
+                    "url": "https://laytongaming.com/collections/pokemon-online",
+                }
+            ],
+        }
+        stdout = io.StringIO()
+        with patch.object(sys, "stdout", stdout):
+            res = scraper.scrape_all_targets(
+                cfg,
+                attempt_runner=fake_runner,
+                http_fetcher=lambda t_cfg, s_cfg: {
+                    "ok": False,
+                    "fallback": True,
+                    "error": "Shopify products.json page 1 failed: HTTP 403",
+                },
+            )
+        self.assertTrue(res["targets"]["pokemon_online"]["ok"])
+        self.assertEqual(res["targets"]["pokemon_online"]["items"][0]["title"], "PW Box")
+        self.assertEqual(runner_calls["n"], 1)
+        out = stdout.getvalue()
+        self.assertIn("[scrape-http] pokemon_online:", out)
+        self.assertIn("ok (playwright-fallback)", out)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@
       "max_pages": 40,
       "currency": "USD",
       "currency_prefix": "$",
-      "notes": "Paginates all pages of first-party Shopify /collections/<handle>/products.json?limit=250&page=N&currency=USD for full-catalog USD tracking, avoiding third-party storepass.co."
+      "notes": "Uses direct HTTP pagination against first-party Shopify /collections/<handle>/products.json?limit=250&page=N&currency=USD for full-catalog USD tracking (avoiding storepass.co), with automatic Playwright fallback if direct HTTP is blocked."
     },
     "laytongaming": {
       "base_url": "https://laytongaming.com",
@@ -23,7 +23,7 @@
       "title_selector": ".grid-view-item__title",
       "price_selector": "dl.price",
       "sold_out_rule": "Sold Out if dl.price.price--sold-out or visible .price__badge--sold-out else In Stock",
-      "notes": "Paginates all pages of first-party Shopify /collections/<handle>/products.json?limit=250&page=N&currency=USD for full-catalog USD tracking, falling back to DOM grid extraction if page 1 products.json is unavailable."
+      "notes": "Uses direct HTTP pagination against first-party Shopify /collections/<handle>/products.json?limit=250&page=N&currency=USD for full-catalog USD tracking, falling back to Playwright (and DOM grid extraction if page 1 products.json is unavailable)."
     }
   },
   "targets": [

@@ -14,9 +14,9 @@ EventBridge Scheduler (rate(1 hour))
         ▼
 AWS Lambda (ARM64 Docker image: Playwright + Chromium)
         │  1. Downloads baselines/*.json & run_health.json from S3 to /tmp
-        │  2. Scrapes all 5 targets in headless Chromium (with retry & isolation)
-        │     • Hobbiesville: full-catalog Shopify /products.json pagination (avoids storepass.co 403)
-        │     • Layton Gaming: full-catalog Shopify /products.json pagination (DOM grid fallback)
+        │  2. Scrapes all 5 targets via hybrid HTTP-first Shopify /products.json (with retry & Playwright fallback)
+        │     • Hobbiesville: direct HTTP /products.json pagination (Playwright fallback; avoids storepass.co 403)
+        │     • Layton Gaming: direct HTTP /products.json pagination (Playwright + DOM grid fallback)
         │  3. Runs pure stdlib monitor.batch_diff(..., allow_init=True)
         │  4. Uploads updated baselines & run_health.json back to S3
         │  5. Logs exact alerts & per-target stats to CloudWatch; sends deduplicated Discord alerts
@@ -40,7 +40,7 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
 | :--- | :--- |
 | `targets.json` | Monitored collections and site extraction rules |
 | `src/monitor.py` | Pure Python stdlib diff & health engine (zero network calls) |
-| `src/scraper.py` | Headless Playwright/Chromium scraper (full-catalog Shopify `products.json` pagination + Layton Gaming DOM fallback) |
+| `src/scraper.py` | Hybrid Shopify HTTP-first `products.json` scraper with headless Playwright/Chromium and DOM fallback |
 | `src/notifier.py` | Deduplicated Discord webhook builder & sender (stdlib `urllib`) |
 | `src/handler.py` | AWS Lambda entrypoint (`STATE_BACKEND=s3`) + optional local dev CLI (`STATE_BACKEND=local`) |
 | `Dockerfile` | `mcr.microsoft.com/playwright/python:v1.52.0-noble` + `awslambdaric` + `boto3` |
