@@ -257,8 +257,14 @@ async (cfg) => {
 
     const title = String(p.title || p.handle || "").replace(/\\s+/g, " ").trim();
     const productType = String(p.product_type || "").replace(/\\s+/g, " ").trim();
+    const rawTags = Array.isArray(p.tags)
+      ? p.tags
+      : typeof p.tags === "string"
+        ? p.tags.split(",")
+        : [];
+    const tags = rawTags.map((t) => String(t || "").trim()).filter(Boolean);
     const isPreorder =
-      hasPreorderText(title) || hasPreorderText(productType) || hasPreorderText(p.tags);
+      hasPreorderText(title) || hasPreorderText(productType) || hasPreorderText(tags);
 
     return {
       title,
@@ -269,6 +275,7 @@ async (cfg) => {
       variant_id: variantId,
       available_variants: variantTitles,
       product_type: productType,
+      tags,
       is_preorder: isPreorder,
       availability: isAvailable ? "In Stock" : "Sold Out",
     };
@@ -454,8 +461,14 @@ async (cfg) => {
 
         const title = String(p.title || p.handle || "").replace(/\\s+/g, " ").trim();
         const productType = String(p.product_type || "").replace(/\\s+/g, " ").trim();
+        const rawTags = Array.isArray(p.tags)
+          ? p.tags
+          : typeof p.tags === "string"
+            ? p.tags.split(",")
+            : [];
+        const tags = rawTags.map((t) => String(t || "").trim()).filter(Boolean);
         const isPreorder =
-          hasPreorderText(title) || hasPreorderText(productType) || hasPreorderText(p.tags);
+          hasPreorderText(title) || hasPreorderText(productType) || hasPreorderText(tags);
 
         return {
           title,
@@ -466,6 +479,7 @@ async (cfg) => {
           variant_id: variantId,
           available_variants: variantTitles,
           product_type: productType,
+          tags,
           is_preorder: isPreorder,
           availability: isAvailable ? "In Stock" : "Sold Out",
         };
@@ -880,7 +894,23 @@ def _scrape_single_target(
             if on_stage is not None:
                 on_stage("extract")
             items = extractor(page, site_cfg)
-            if not items:
+            target_filters = target_cfg.get("filters")
+            if items and isinstance(target_filters, dict) and target_filters:
+                items = _filter_scraped_items(items, target_filters)
+                if not items:
+                    last_error = "Scrape returned 0 items after filtering"
+                    diag = _collect_page_diagnostics(page, site_cfg, http_status, http_errors, failed_requests)
+                    diag["error"] = last_error
+                    print(
+                        f"[scrape-diag] {label} attempt={attempt + 1}/{attempts}: "
+                        f"{json.dumps(diag, ensure_ascii=False)}"
+                    )
+                else:
+                    ok_res: Dict[str, Any] = {"ok": True, "items": items}
+                    if on_result is not None:
+                        on_result(ok_res)
+                    return ok_res
+            elif not items:
                 last_error = "Scrape returned 0 items"
                 diag = _collect_page_diagnostics(page, site_cfg, http_status, http_errors, failed_requests)
                 diag["error"] = last_error
@@ -889,7 +919,7 @@ def _scrape_single_target(
                     f"{json.dumps(diag, ensure_ascii=False)}"
                 )
             else:
-                ok_res: Dict[str, Any] = {"ok": True, "items": items}
+                ok_res = {"ok": True, "items": items}
                 if on_result is not None:
                     on_result(ok_res)
                 return ok_res
@@ -1240,6 +1270,83 @@ def _parse_shopify_created_at(raw: Any) -> float:
         return 0.0
 
 
+def _normalize_shopify_tags(raw: Any) -> List[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        parts = raw
+    elif isinstance(raw, str):
+        parts = raw.split(",")
+    else:
+        parts = [raw]
+    return [str(part).strip() for part in parts if str(part or "").strip()]
+
+
+def _filter_scraped_items(
+    items: List[Dict[str, Any]],
+    filters: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Filter scraped items using declarative include/exclude keyword and product_type rules."""
+    if not filters or not isinstance(filters, dict):
+        return list(items)
+
+    include_keywords = [
+        str(k).strip().lower()
+        for k in (filters.get("include_keywords") or [])
+        if str(k or "").strip()
+    ]
+    exclude_keywords = [
+        str(k).strip().lower()
+        for k in (filters.get("exclude_keywords") or [])
+        if str(k or "").strip()
+    ]
+    include_types = {
+        str(t).strip().lower()
+        for t in (filters.get("include_product_types") or [])
+        if str(t or "").strip()
+    }
+    exclude_types = {
+        str(t).strip().lower()
+        for t in (filters.get("exclude_product_types") or [])
+        if str(t or "").strip()
+    }
+
+    kept: List[Dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        ptype = str(item.get("product_type") or "").strip().lower()
+        if ptype and ptype in exclude_types:
+            continue
+
+        tags = item.get("tags") or []
+        tags_str = " ".join(str(t) for t in tags) if isinstance(tags, list) else str(tags)
+        haystack = f"{item.get('title') or ''} {item.get('url') or ''} {tags_str} {ptype}".lower()
+
+        if any(ek in haystack for ek in exclude_keywords):
+            continue
+        if include_types and ptype not in include_types:
+            continue
+        if include_keywords and not any(ik in haystack for ik in include_keywords):
+            continue
+        kept.append(item)
+    return kept
+
+
+def _parse_retry_after_seconds(headers: Any, default_delay: float) -> float:
+    raw = ""
+    if headers is not None and hasattr(headers, "get"):
+        raw = str(headers.get("Retry-After") or headers.get("retry-after") or "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if math.isfinite(parsed):
+                return max(1.0, min(5.0, parsed))
+        except ValueError:
+            pass
+    return max(2.0, default_delay)
+
+
 def _transform_shopify_products(
     products: List[Dict[str, Any]],
     *,
@@ -1247,16 +1354,16 @@ def _transform_shopify_products(
     origin: str,
     currency_prefix: str,
     limit: int = 0,
+    filters: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     sorted_products = sorted(
         products,
         key=lambda p: _parse_shopify_created_at(p.get("created_at")),
         reverse=True,
     )
-    selected = sorted_products[:limit] if limit > 0 else sorted_products
 
     items: List[Dict[str, Any]] = []
-    for product in selected:
+    for product in sorted_products:
         raw_variants = product.get("variants")
         variants = [v for v in raw_variants if isinstance(v, dict)] if isinstance(raw_variants, list) else []
         available_variants = [v for v in variants if v.get("available") is True]
@@ -1307,10 +1414,11 @@ def _transform_shopify_products(
         handle = str(product.get("handle") or "").strip()
         title = _WHITESPACE_RE.sub(" ", str(product.get("title") or handle)).strip()
         product_type = _WHITESPACE_RE.sub(" ", str(product.get("product_type") or "")).strip()
+        tags = _normalize_shopify_tags(product.get("tags"))
         is_preorder = (
             _has_preorder_text(title)
             or _has_preorder_text(product_type)
-            or _has_preorder_text(product.get("tags"))
+            or _has_preorder_text(tags)
         )
 
         items.append(
@@ -1323,10 +1431,16 @@ def _transform_shopify_products(
                 "variant_id": variant_id,
                 "available_variants": variant_titles,
                 "product_type": product_type,
+                "tags": tags,
                 "is_preorder": is_preorder,
                 "availability": "In Stock" if is_available else "Sold Out",
             }
         )
+
+    if filters:
+        items = _filter_scraped_items(items, filters)
+    if limit > 0:
+        items = items[:limit]
     return items
 
 
@@ -1336,6 +1450,8 @@ def _scrape_shopify_http_target(
     *,
     opener: Any = None,
     cookie_jar: Optional[http.cookiejar.CookieJar] = None,
+    skip_cart_init: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
     """Fetch full Shopify collection catalog via stdlib HTTP products.json fast-path."""
     url = str(target_cfg.get("url") or "").strip()
@@ -1367,6 +1483,7 @@ def _scrape_shopify_http_target(
     fetch_timeout_s = max(
         1.0, float(site_cfg.get("fetch_timeout_ms") or DEFAULT_FETCH_TIMEOUT_MS) / 1000.0
     )
+    request_delay = max(0.0, float(site_cfg.get("request_delay_seconds") or 0.0))
 
     jar = cookie_jar if cookie_jar is not None else http.cookiejar.CookieJar()
     http_opener = (
@@ -1388,18 +1505,28 @@ def _scrape_shopify_http_target(
         return ""
 
     def _get_json(full_url: str) -> Tuple[Any, Dict[str, str]]:
-        req = urllib.request.Request(full_url, headers=headers, method="GET")
-        with http_opener.open(req, timeout=fetch_timeout_s) as resp:
-            status = getattr(resp, "status", 200)
-            if status >= 400:
-                raise urllib.error.HTTPError(
-                    full_url, status, f"HTTP {status}", getattr(resp, "headers", None), None  # type: ignore[arg-type]
-                )
-            body = resp.read().decode("utf-8")
-            resp_headers = dict(resp.headers.items()) if getattr(resp, "headers", None) else {}
-        return json.loads(body), resp_headers
+        for retry_idx in range(2):
+            req = urllib.request.Request(full_url, headers=headers, method="GET")
+            try:
+                with http_opener.open(req, timeout=fetch_timeout_s) as resp:
+                    status = getattr(resp, "status", 200)
+                    if status >= 400:
+                        raise urllib.error.HTTPError(
+                            full_url, status, f"HTTP {status}", getattr(resp, "headers", None), None  # type: ignore[arg-type]
+                        )
+                    body = resp.read().decode("utf-8")
+                    resp_headers = dict(resp.headers.items()) if getattr(resp, "headers", None) else {}
+                return json.loads(body), resp_headers
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and retry_idx == 0:
+                    wait_s = _parse_retry_after_seconds(getattr(exc, "headers", None), request_delay)
+                    sleep_fn(wait_s)
+                    continue
+                raise
+        raise RuntimeError(f"Failed to fetch {full_url}")
 
-    if target_currency:
+    cart_initialized = skip_cart_init
+    if target_currency and not skip_cart_init:
         cart_url = f"{origin}/cart.js?currency={quote(target_currency, safe='')}"
         try:
             cart_data, _ = _get_json(cart_url)
@@ -1416,10 +1543,15 @@ def _scrape_shopify_http_target(
                 "fallback": False,
                 "error": f"Expected currency {target_currency}, got {active_currency}",
             }
+        cart_initialized = True
+        if request_delay > 0:
+            sleep_fn(request_delay)
 
     seen = set()
     products: List[Dict[str, Any]] = []
     for page_num in range(1, max_pages + 1):
+        if page_num > 1 and request_delay > 0:
+            sleep_fn(request_delay)
         page_url = (
             f"{origin}/collections/{collection_handle}/products.json"
             f"?limit=250&page={page_num}{currency_query}"
@@ -1428,10 +1560,16 @@ def _scrape_shopify_http_target(
             pj_data, _ = _get_json(page_url)
         except Exception as exc:
             if page_num == 1:
-                return {"ok": False, "fallback": True, "error": f"Shopify products.json page 1 failed: {exc}"}
+                return {
+                    "ok": False,
+                    "fallback": True,
+                    "cart_initialized": cart_initialized,
+                    "error": f"Shopify products.json page 1 failed: {exc}",
+                }
             return {
                 "ok": False,
                 "fallback": False,
+                "cart_initialized": cart_initialized,
                 "error": f"Shopify products.json page {page_num} failed: {exc}",
             }
 
@@ -1441,6 +1579,7 @@ def _scrape_shopify_http_target(
                 return {
                     "ok": False,
                     "fallback": False,
+                    "cart_initialized": cart_initialized,
                     "error": f"Expected currency {target_currency}, got {cookie_curr}",
                 }
 
@@ -1449,11 +1588,13 @@ def _scrape_shopify_http_target(
                 return {
                     "ok": False,
                     "fallback": True,
+                    "cart_initialized": cart_initialized,
                     "error": "Shopify products.json page 1 returned invalid JSON schema",
                 }
             return {
                 "ok": False,
                 "fallback": False,
+                "cart_initialized": cart_initialized,
                 "error": f"Shopify products.json page {page_num} returned invalid JSON schema",
             }
 
@@ -1475,6 +1616,7 @@ def _scrape_shopify_http_target(
         return {
             "ok": False,
             "fallback": True,
+            "cart_initialized": cart_initialized,
             "error": "Direct HTTP Shopify products.json returned 0 items",
         }
 
@@ -1484,8 +1626,21 @@ def _scrape_shopify_http_target(
         origin=origin,
         currency_prefix=currency_prefix,
         limit=limit,
+        filters=target_cfg.get("filters"),
     )
-    return {"ok": True, "items": items, "transport": "http"}
+    if not items:
+        return {
+            "ok": False,
+            "fallback": False,
+            "cart_initialized": cart_initialized,
+            "error": "Direct HTTP Shopify products.json returned 0 items after filtering",
+        }
+    return {
+        "ok": True,
+        "items": items,
+        "transport": "http",
+        "cart_initialized": cart_initialized,
+    }
 
 
 def scrape_all_targets(
@@ -1509,8 +1664,8 @@ def scrape_all_targets(
     default_http_enabled = browser_launcher is None and extractors is None and attempt_runner is None
     launcher = browser_launcher if browser_launcher is not None else _default_browser_launcher
     active_runner = attempt_runner if attempt_runner is not None else _run_target_attempt_subprocess
-    active_http_fetcher = http_fetcher if http_fetcher is not None else _scrape_shopify_http_target
 
+    http_sessions: Dict[Tuple[str, str], Dict[str, Any]] = {}
     results: Dict[str, Dict[str, Any]] = {}
 
     for target_cfg in targets:
@@ -1528,6 +1683,7 @@ def scrape_all_targets(
         site_cfg = dict(sites_cfg.get(site_id) or {})
         site_cfg.setdefault("fetch_timeout_ms", DEFAULT_FETCH_TIMEOUT_MS)
         locale = str(site_cfg.get("locale") or DEFAULT_LOCALE).strip() or DEFAULT_LOCALE
+        request_delay = max(0.0, float(site_cfg.get("request_delay_seconds") or 0.0))
 
         started = time.monotonic()
         attempts = max_retries + 1
@@ -1542,8 +1698,42 @@ def scrape_all_targets(
 
         if try_http:
             last_http_error = "Unknown HTTP scrape error"
+            target_url = str(target_cfg.get("url") or "").strip()
+            split_url = urlsplit(target_url)
+            origin = f"{split_url.scheme}://{split_url.netloc}" if split_url.scheme and split_url.netloc else ""
+            session_key = (site_id, origin)
+            session: Optional[Dict[str, Any]] = None
+            if http_fetcher is None:
+                session = http_sessions.get(session_key)
+                if session is None:
+                    jar = http.cookiejar.CookieJar()
+                    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+                    session = {
+                        "jar": jar,
+                        "opener": opener,
+                        "cart_initialized": False,
+                        "request_count": 0,
+                    }
+                    http_sessions[session_key] = session
+
             for attempt in range(attempts):
-                http_res = active_http_fetcher(target_cfg, site_cfg)
+                if http_fetcher is not None:
+                    http_res = http_fetcher(target_cfg, site_cfg)
+                else:
+                    assert session is not None
+                    if session["request_count"] > 0 and request_delay > 0:
+                        sleep_fn(request_delay)
+                    http_res = _scrape_shopify_http_target(
+                        target_cfg,
+                        site_cfg,
+                        opener=session["opener"],
+                        cookie_jar=session["jar"],
+                        skip_cart_init=bool(session["cart_initialized"]),
+                        sleep_fn=sleep_fn,
+                    )
+                    session["request_count"] += 1
+                    if http_res.get("cart_initialized"):
+                        session["cart_initialized"] = True
                 if http_res.get("ok"):
                     result = {"ok": True, "items": http_res.get("items") or []}
                     transport = str(http_res.get("transport") or "http")

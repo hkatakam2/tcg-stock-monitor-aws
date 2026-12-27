@@ -408,6 +408,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
             target_cfg = targets_by_id[target_id]
             target_name = str(target_cfg.get("name") or target_id)
             target_url = str(target_cfg.get("url") or "").strip() or None
+            target_notify = target_cfg.get("notify", True) is not False
             site_id = str(target_cfg.get("site") or "")
             site_cfg = sites_cfg.get(site_id) or {}
             base_url = str(site_cfg.get("base_url") or "")
@@ -430,6 +431,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                 target_results[target_id] = {
                     "target_name": target_name,
                     "target_url": target_url,
+                    "notify": target_notify,
                     "ok": False,
                     "error": err_msg,
                     "consecutive_errors": consecutive,
@@ -453,6 +455,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                 target_results[target_id] = {
                     "target_name": target_name,
                     "target_url": target_url,
+                    "notify": target_notify,
                     "ok": False,
                     "error": err_msg,
                     "consecutive_errors": consecutive,
@@ -477,6 +480,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                 target_results[target_id] = {
                     "target_name": target_name,
                     "target_url": target_url,
+                    "notify": target_notify,
                     "ok": False,
                     "error": err_msg,
                     "consecutive_errors": consecutive,
@@ -500,6 +504,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                     target_results[target_id] = {
                         "target_name": target_name,
                         "target_url": target_url,
+                        "notify": target_notify,
                         "ok": False,
                         "error": err_msg,
                         "consecutive_errors": consecutive,
@@ -533,6 +538,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                 target_results[target_id] = {
                     "target_name": target_name,
                     "target_url": target_url,
+                    "notify": target_notify,
                     "ok": True,
                     "initialized": True,
                     "seeded_count": len(seeded_items),
@@ -597,6 +603,8 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                         "price": item["price"],
                         "availability": item["availability"],
                     }
+                    if not target_notify:
+                        alert["notify"] = False
                     if item["availability"] == "in_stock":
                         t_new_in_stock.append(_enrich_alert(alert, item))
                     else:
@@ -627,6 +635,8 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
                             },
                             item,
                         )
+                        if not target_notify:
+                            restock_alert["notify"] = False
                         if old.get("price"):
                             restock_alert["previous_price"] = old.get("price")
                         t_restocks.append(restock_alert)
@@ -657,6 +667,7 @@ def batch_diff(config_path: Path, input_data: Any, allow_init: bool = False) -> 
             target_results[target_id] = {
                 "target_name": target_name,
                 "target_url": target_url,
+                "notify": target_notify,
                 "ok": True,
                 "initialized": False,
                 "scraped_count": len(scraped_items),
@@ -738,6 +749,7 @@ def get_status(config_path: Path) -> Dict[str, Any]:
                 "name": target_cfg.get("name"),
                 "site": target_cfg.get("site"),
                 "state_file": str(target_cfg["state_file"]),
+                "notify": target_cfg.get("notify", True) is not False,
                 "baseline_exists": exists,
                 "updated_at": updated_at,
                 "item_count": item_count,

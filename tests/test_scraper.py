@@ -926,6 +926,349 @@ class ScraperTests(unittest.TestCase):
         self.assertIn("[scrape-http] pokemon_online:", out)
         self.assertIn("ok (playwright-fallback)", out)
 
+    def test_filter_scraped_items_keeps_sealed_mtg_and_excludes_dnd_and_accessories(self) -> None:
+        targets_cfg = json.loads((Path(__file__).resolve().parent.parent / "targets.json").read_text(encoding="utf-8"))
+        wotc = next(t for t in targets_cfg["targets"] if t["id"] == "wotc_mtg")
+        filters = wotc["filters"]
+
+        items = [
+            {
+                "title": "(Early Access) MTG X Star Wars Booster Box + Collector Booster Box (Pre Order)",
+                "url": "/collections/wizards-of-the-coast/products/early-access-mtg-x-star-wars-booster-box-collector-booster-box-pre-order",
+                "product_type": "",
+                "tags": ["*Show_Pre Orders", "Brands:Wizards Of The Coast", "Categories:Trading Cards", "Type:Booster Box"],
+            },
+            {
+                "title": "Secret Lair Drop Series - Secret Lair x Stardew Valley: Welcome to Stardew Valley (Non-Foil)",
+                "url": "/collections/wizards-of-the-coast/products/secret-lair-stardew-valley",
+                "product_type": "Collection Box",
+                "tags": ["Brands:Wizards Of The Coast", "Categories:Trading Cards"],
+            },
+            {
+                "title": "Innistrad: Crimson Vow - Prerelease Pack - Innistrad: Crimson Vow (VOW)",
+                "url": "/collections/wizards-of-the-coast/products/innistrad-crimson-vow-prerelease-pack",
+                "product_type": "Prerelease Kit",
+                "tags": ["Type:Prerelease Kit"],
+            },
+            {
+                "title": "MTG - Dungeons & Dragons: Adventures in the Forgotten Realms - Prerelease Kit",
+                "url": "/collections/wizards-of-the-coast/products/mtg-afr-prerelease",
+                "product_type": "Prerelease Kit",
+                "tags": ["Brands:Wizards Of The Coast"],
+            },
+            {
+                "title": "MTG - Secrets of Strixhaven - Commander Deck - Lorehold Spirit",
+                "url": "/collections/wizards-of-the-coast/products/mtg-lorehold-spirit",
+                "product_type": "Deck Box",
+                "tags": ["Brands:Wizards Of The Coast"],
+            },
+            {
+                "title": "D&D: 5E - Arcana Unleashed: Deadfall - Reg. Cover (HC)",
+                "url": "/collections/wizards-of-the-coast/products/dd-5e-arcana",
+                "product_type": "Books",
+                "tags": ["Brands:Wizards Of The Coast"],
+            },
+            {
+                "title": "Dungeons & Dragons - 5th Edition 2024 - Reference Cards - Magic Items: Rare & Very Rare",
+                "url": "/collections/wizards-of-the-coast/products/dd-magic-items",
+                "product_type": "Role Playing Game",
+                "tags": ["Brands:Wizards Of The Coast"],
+            },
+            {
+                "title": "Dungeons & Dragons World Of Warcraft Minis Horde Pack",
+                "url": "/collections/wizards-of-the-coast/products/dd-minis",
+                "product_type": "Miniature",
+                "tags": ["Brands:Wizards Of The Coast"],
+            },
+            {
+                "title": "Dungeons & Dragons: Bedlam in Neverwinter",
+                "url": "/collections/wizards-of-the-coast/products/dd-bedlam",
+                "product_type": "Board Games",
+                "tags": ["Brands:Wizards Of The Coast"],
+            },
+            {
+                "title": "Dungeons & Dragons - Frostmaiden's Aurora Advent Calendar 2025",
+                "url": "/collections/wizards-of-the-coast/products/dd-dice",
+                "product_type": "Dice",
+                "tags": ["Categories:Supplies"],
+            },
+            {
+                "title": "Prismari Command (Extended Art)(Foil)",
+                "url": "/collections/wizards-of-the-coast/products/copy-of-single",
+                "product_type": "Single",
+                "tags": ["Brands:Wizards Of The Coast"],
+            },
+            {
+                "title": 'MTG - Fleece Throw Blanket - 45"X60" Liliana of The veil',
+                "url": "/collections/wizards-of-the-coast/products/mtg-blanket",
+                "product_type": "Homeware",
+                "tags": ["Brands:Wizards Of The Coast"],
+            },
+            {
+                "title": "Magic: The Gathering Jace, the Mind Sculptor Tin Lunch Box",
+                "url": "/collections/wizards-of-the-coast/products/mtg-tin",
+                "product_type": "Tin",
+                "tags": ["Brands:Wizards Of The Coast"],
+            },
+            {
+                "title": "Ultra Pro - Playmat - MTG Return to Tarkir - 8ft Table",
+                "url": "/collections/wizards-of-the-coast/products/mtg-playmat",
+                "product_type": "Playmat",
+                "tags": ["Brands:Wizards Of The Coast"],
+            },
+        ]
+
+        kept = scraper._filter_scraped_items(items, filters)
+        kept_titles = [row["title"] for row in kept]
+        self.assertEqual(
+            kept_titles,
+            [
+                "(Early Access) MTG X Star Wars Booster Box + Collector Booster Box (Pre Order)",
+                "Secret Lair Drop Series - Secret Lair x Stardew Valley: Welcome to Stardew Valley (Non-Foil)",
+                "Innistrad: Crimson Vow - Prerelease Pack - Innistrad: Crimson Vow (VOW)",
+                "MTG - Dungeons & Dragons: Adventures in the Forgotten Realms - Prerelease Kit",
+                "MTG - Secrets of Strixhaven - Commander Deck - Lorehold Spirit",
+            ],
+        )
+
+    def test_shopify_http_filters_pacing_and_429_retry(self) -> None:
+        base = "https://www.hobbiesville.com"
+        attempts: Dict[str, int] = {}
+        sleeps: List[float] = []
+
+        class _FakeResp:
+            def __init__(self, payload: Any) -> None:
+                self._body = json.dumps(payload).encode("utf-8")
+                self.status = 200
+                self.headers: Dict[str, str] = {}
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        page1_url = f"{base}/collections/wotc/products.json?limit=250&page=1&currency=USD"
+        cart_url = f"{base}/cart.js?currency=USD"
+
+        class _RateLimitedOpener:
+            def __init__(self) -> None:
+                self.urls: List[str] = []
+
+            def open(self, req: Any, timeout: float = 20.0) -> _FakeResp:
+                url = req.full_url
+                self.urls.append(url)
+                attempts[url] = attempts.get(url, 0) + 1
+                if url == cart_url:
+                    return _FakeResp({"currency": "USD"})
+                if url == page1_url and attempts[url] == 1:
+                    raise urllib.error.HTTPError(
+                        url,
+                        429,
+                        "Too Many Requests",
+                        {"Retry-After": "10"},  # type: ignore[arg-type]
+                        io.BytesIO(b"rate limited"),
+                    )
+                return _FakeResp(
+                    {
+                        "products": [
+                            {
+                                "handle": "mtg-box",
+                                "title": "MTG Box",
+                                "product_type": "Booster Box",
+                                "tags": ["Brands:Wizards Of The Coast"],
+                                "variants": [{"id": 1, "price": "100.00", "available": True}],
+                            },
+                            {
+                                "handle": "dd-book",
+                                "title": "D&D Book",
+                                "product_type": "Books",
+                                "tags": ["Brands:Wizards Of The Coast"],
+                                "variants": [{"id": 2, "price": "40.00", "available": True}],
+                            },
+                        ]
+                    }
+                )
+
+        opener = _RateLimitedOpener()
+        res = scraper._scrape_shopify_http_target(
+            {
+                "id": "wotc_mtg",
+                "site": "hobbiesville",
+                "url": f"{base}/collections/wotc",
+                "filters": {"include_keywords": ["mtg"], "exclude_product_types": ["Books"]},
+            },
+            {"currency": "USD", "currency_prefix": "$", "request_delay_seconds": 1.2},
+            opener=opener,
+            sleep_fn=sleeps.append,
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["cart_initialized"])
+        self.assertEqual([it["title"] for it in res["items"]], ["MTG Box"])
+        self.assertEqual(res["items"][0]["tags"], ["Brands:Wizards Of The Coast"])
+        # 1.2s pacing after /cart.js, then 5.0s clamped Retry-After on HTTP 429.
+        self.assertEqual(sleeps, [1.2, 5.0])
+        self.assertEqual(attempts[page1_url], 2)
+
+        # Filtering everything out fails loudly instead of returning ok with 0 items.
+        res_empty = scraper._scrape_shopify_http_target(
+            {
+                "id": "wotc_mtg",
+                "site": "hobbiesville",
+                "url": f"{base}/collections/wotc",
+                "filters": {"include_keywords": ["nonexistent"]},
+            },
+            {"currency": "USD", "currency_prefix": "$", "request_delay_seconds": 0},
+            opener=opener,
+            skip_cart_init=True,
+            sleep_fn=sleeps.append,
+        )
+        self.assertFalse(res_empty["ok"])
+        self.assertFalse(res_empty["fallback"])
+        self.assertIn("0 items after filtering", res_empty["error"])
+
+    def test_scrape_all_targets_reuses_http_session_and_paces_same_host(self) -> None:
+        base = "https://www.hobbiesville.com"
+        requested_urls: List[str] = []
+        sleeps: List[float] = []
+        seen_openers: List[int] = []
+
+        class _FakeResp:
+            def __init__(self, payload: Any) -> None:
+                self._body = json.dumps(payload).encode("utf-8")
+                self.status = 200
+                self.headers: Dict[str, str] = {}
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class _FakeOpener:
+            def open(self, req: Any, timeout: float = 20.0) -> _FakeResp:
+                seen_openers.append(id(self))
+                requested_urls.append(req.full_url)
+                if "/cart.js" in req.full_url:
+                    return _FakeResp({"currency": "USD"})
+                return _FakeResp(
+                    {
+                        "products": [
+                            {
+                                "handle": "box",
+                                "title": "MTG Box",
+                                "variants": [{"id": 1, "price": "50.00", "available": True}],
+                            }
+                        ]
+                    }
+                )
+
+        cfg = {
+            "max_retries": 0,
+            "retry_wait_seconds": 0,
+            "sites": {
+                "hobbiesville": {
+                    "currency": "USD",
+                    "currency_prefix": "$",
+                    "request_delay_seconds": 1.2,
+                }
+            },
+            "targets": [
+                {"id": "t1", "site": "hobbiesville", "url": f"{base}/collections/one"},
+                {"id": "t2", "site": "hobbiesville", "url": f"{base}/collections/two"},
+            ],
+        }
+        with (
+            patch.object(scraper.urllib.request, "build_opener", return_value=_FakeOpener()) as build_mock,
+            patch.object(sys, "stdout", io.StringIO()),
+        ):
+            res = scraper.scrape_all_targets(cfg, sleep_fn=sleeps.append)
+
+        self.assertTrue(res["targets"]["t1"]["ok"])
+        self.assertTrue(res["targets"]["t2"]["ok"])
+        self.assertEqual(build_mock.call_count, 1)
+        self.assertEqual(len(set(seen_openers)), 1)
+        self.assertEqual(sum("/cart.js" in u for u in requested_urls), 1)
+        # 1.2s between /cart.js and t1 page 1, plus 1.2s before t2.
+        self.assertEqual(sleeps, [1.2, 1.2])
+
+    def test_playwright_path_applies_target_filters(self) -> None:
+        class _FilterPage(_FakePage):
+            def evaluate(self, script: str, arg: Any = None) -> Any:
+                if script == scraper._DIAG_JS:
+                    return {"selector_total": 2, "selector_visible": 2, "body_snippet": ""}
+                return [
+                    {"title": "MTG Box", "url": "/products/mtg-box", "product_type": "Booster Box", "tags": ["MTG"]},
+                    {"title": "D&D Book", "url": "/products/dd-book", "product_type": "Books", "tags": ["D&D"]},
+                ]
+
+        class _FilterContext(_FakeContext):
+            def new_page(self) -> _FilterPage:
+                p = _FilterPage()
+                self.pages.append(p)
+                return p
+
+        ctx = _FilterContext()
+        res = scraper._scrape_single_target(
+            context=ctx,
+            target_cfg={
+                "id": "wotc_mtg",
+                "site": "hobbiesville",
+                "url": "https://www.hobbiesville.com/collections/wizards-of-the-coast",
+                "filters": {"include_keywords": ["mtg"], "exclude_product_types": ["Books"]},
+            },
+            site_cfg={"currency": "USD"},
+            extractor=lambda page, cfg: page.evaluate("fake", cfg),
+            max_retries=0,
+            retry_wait_seconds=0,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual([item["title"] for item in res["items"]], ["MTG Box"])
+
+        # Filtered to empty fails loudly on Playwright path too.
+        with patch.object(sys, "stdout", io.StringIO()):
+            res_empty = scraper._scrape_single_target(
+                context=ctx,
+                target_cfg={
+                    "id": "wotc_mtg",
+                    "site": "hobbiesville",
+                    "url": "https://www.hobbiesville.com/collections/wizards-of-the-coast",
+                    "filters": {"include_keywords": ["no-match"]},
+                },
+                site_cfg={"currency": "USD"},
+                extractor=lambda page, cfg: page.evaluate("fake", cfg),
+                max_retries=0,
+                retry_wait_seconds=0,
+            )
+        self.assertFalse(res_empty["ok"])
+        self.assertIn("0 items after filtering", res_empty["error"])
+
+    def test_targets_json_shadow_test_configuration(self) -> None:
+        targets_cfg = json.loads((Path(__file__).resolve().parent.parent / "targets.json").read_text(encoding="utf-8"))
+        self.assertEqual(targets_cfg["sites"]["hobbiesville"]["request_delay_seconds"], 1.2)
+        by_id = {t["id"]: t for t in targets_cfg["targets"]}
+        expected_ids = {
+            "mtg_all",
+            "mtg_booster_boxes",
+            "mtg_collection_boxes",
+            "magic_online",
+            "pokemon_online",
+            "mtg_pre_orders",
+            "wotc_mtg",
+        }
+        self.assertEqual(set(by_id.keys()), expected_ids)
+        self.assertIsNot(by_id["pokemon_online"].get("enabled"), False)
+        self.assertIsNot(by_id["mtg_pre_orders"].get("notify"), False)
+        self.assertIs(by_id["wotc_mtg"].get("notify"), False)
+        self.assertIn("filters", by_id["wotc_mtg"])
+        self.assertNotIn("Deck Box", by_id["wotc_mtg"]["filters"]["exclude_product_types"])
+
 
 if __name__ == "__main__":
     unittest.main()

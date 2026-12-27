@@ -346,6 +346,87 @@ class MonitorTests(unittest.TestCase):
                 "https://www.hobbiesville.com/collections/magic-the-gathering",
             )
 
+    def test_shadow_target_tags_alerts_and_status_notify_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cfg = {
+                "retry_wait_seconds": 0,
+                "max_retries": 0,
+                "health_file": "run_health.json",
+                "sites": {"hobbiesville": {"base_url": "https://www.hobbiesville.com"}},
+                "targets": [
+                    {
+                        "id": "live_mtg",
+                        "site": "hobbiesville",
+                        "name": "Hobbiesville — Live",
+                        "state_file": "baselines/live.json",
+                        "url": "https://www.hobbiesville.com/collections/magic-the-gathering",
+                    },
+                    {
+                        "id": "shadow_wotc",
+                        "site": "hobbiesville",
+                        "name": "Hobbiesville — WotC (Shadow)",
+                        "state_file": "baselines/shadow.json",
+                        "url": "https://www.hobbiesville.com/collections/wizards-of-the-coast",
+                        "notify": False,
+                    },
+                ],
+            }
+            config_path = root / "targets.json"
+            config_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            seed = {
+                "targets": {
+                    "live_mtg": {
+                        "items": [
+                            {"title": "Old Box", "url": "https://www.hobbiesville.com/products/old-box", "availability": "Sold Out"}
+                        ]
+                    },
+                    "shadow_wotc": {
+                        "items": [
+                            {"title": "Old Box", "url": "https://www.hobbiesville.com/products/old-box", "availability": "Sold Out"}
+                        ]
+                    },
+                }
+            }
+            init_res = monitor.batch_diff(config_path, seed, allow_init=True)
+            self.assertTrue(init_res["targets"]["live_mtg"]["notify"])
+            self.assertFalse(init_res["targets"]["shadow_wotc"]["notify"])
+
+            next_run = {
+                "targets": {
+                    "live_mtg": {
+                        "items": [
+                            {"title": "Old Box", "url": "https://www.hobbiesville.com/products/old-box", "availability": "In Stock"}
+                        ]
+                    },
+                    "shadow_wotc": {
+                        "items": [
+                            {"title": "Old Box", "url": "https://www.hobbiesville.com/products/old-box", "availability": "In Stock"},
+                            {"title": "Shadow Drop", "url": "https://www.hobbiesville.com/products/shadow-drop", "availability": "In Stock"},
+                            {"title": "Shadow OOS", "url": "https://www.hobbiesville.com/products/shadow-oos", "availability": "Sold Out"},
+                        ]
+                    },
+                }
+            }
+            res = monitor.batch_diff(config_path, next_run, allow_init=False)
+            self.assertTrue(res["targets"]["live_mtg"]["notify"])
+            self.assertFalse(res["targets"]["shadow_wotc"]["notify"])
+
+            restock_by_tid = {a["target_id"]: a for a in res["alerts"]["restocks"]}
+            self.assertNotIn("notify", restock_by_tid["live_mtg"])
+            self.assertIs(restock_by_tid["shadow_wotc"]["notify"], False)
+            self.assertIs(res["alerts"]["new_in_stock"][0]["notify"], False)
+            self.assertIs(res["alerts"]["new_other"][0]["notify"], False)
+
+            shadow_baseline = json.loads((root / "baselines/shadow.json").read_text(encoding="utf-8"))
+            self.assertIn("shadow-drop", shadow_baseline["items"])
+
+            status = monitor.get_status(config_path)
+            status_by_id = {t["id"]: t for t in status["targets"]}
+            self.assertTrue(status_by_id["live_mtg"]["notify"])
+            self.assertFalse(status_by_id["shadow_wotc"]["notify"])
+
 
 if __name__ == "__main__":
     unittest.main()

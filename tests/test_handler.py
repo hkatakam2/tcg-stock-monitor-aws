@@ -922,6 +922,123 @@ class HandlerTests(unittest.TestCase):
             self.assertEqual(sent[0]["url"], "https://discord.com/api/webhooks/2/ops")
             self.assertIn("(2x)", sent[0]["payload"]["embeds"][0]["fields"][0]["value"])
 
+    def test_shadow_and_live_targets_end_to_end(self) -> None:
+        s3 = _FakeS3Client()
+        store = handler.S3StateStore(bucket="test-bucket", prefix="shadow-test", s3_client=s3)
+        sent: List[Dict[str, Any]] = []
+
+        def fake_notify(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            sent.append({"url": url, "payload": payload})
+            return {"sent": True, "status": 204}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "targets.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "retry_wait_seconds": 0,
+                        "max_retries": 0,
+                        "health_file": "run_health.json",
+                        "sites": {"hobbiesville": {"base_url": "https://www.hobbiesville.com"}},
+                        "targets": [
+                            {
+                                "id": "mtg_pre_orders",
+                                "site": "hobbiesville",
+                                "name": "Hobbiesville — MTG Pre-Orders",
+                                "state_file": "baselines/preorders.json",
+                                "url": "https://www.hobbiesville.com/collections/magic-the-gathering-pre-orders",
+                            },
+                            {
+                                "id": "wotc_mtg",
+                                "site": "hobbiesville",
+                                "name": "Hobbiesville — WotC MTG (Shadow)",
+                                "state_file": "baselines/wotc.json",
+                                "url": "https://www.hobbiesville.com/collections/wizards-of-the-coast",
+                                "notify": False,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Seed both targets.
+            handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/stock",
+                ops_webhook_url="https://discord.com/api/webhooks/2/ops",
+                scrape_fn=lambda _: {
+                    "targets": {
+                        "mtg_pre_orders": {"ok": True, "items": []},
+                        "wotc_mtg": {"ok": True, "items": []},
+                    }
+                },
+                notify_fn=fake_notify,
+            )
+
+            # 1. Shadow-only detection updates S3 and logs alert, sends 0 stock Discord cards, sends heartbeat.
+            res_shadow = handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/stock",
+                ops_webhook_url="https://discord.com/api/webhooks/2/ops",
+                notify_on_no_change=True,
+                scrape_fn=lambda _: {
+                    "targets": {
+                        "mtg_pre_orders": {"ok": True, "items": []},
+                        "wotc_mtg": {
+                            "ok": True,
+                            "items": [
+                                {
+                                    "title": "MTG X Secret Lair x Dune",
+                                    "url": "https://www.hobbiesville.com/products/mtg-x-secret-lair-x-dune",
+                                    "price": "$48.00",
+                                    "availability": "In Stock",
+                                }
+                            ],
+                        },
+                    }
+                },
+                notify_fn=fake_notify,
+            )
+            self.assertEqual(len(res_shadow["alerts"]["new_in_stock"]), 1)
+            self.assertIs(res_shadow["alerts"]["new_in_stock"][0]["notify"], False)
+            self.assertFalse(res_shadow["notification"]["stock"]["sent"])
+            self.assertTrue(res_shadow["notification"]["ops"]["sent"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["url"], "https://discord.com/api/webhooks/2/ops")
+            wotc_saved = json.loads(s3.objects["test-bucket/shadow-test/baselines/wotc.json"].decode("utf-8"))
+            self.assertIn("mtg-x-secret-lair-x-dune", wotc_saved["items"])
+
+            # 2. Shared SKU seen by both live + shadow sends 1 card attributed to live target; logs record both.
+            sent.clear()
+            shared_item = {
+                "title": "(Early Access) MTG x Star Wars Bundle",
+                "url": "https://www.hobbiesville.com/products/early-access-mtg-x-star-wars-bundle",
+                "price": "$201.00",
+                "availability": "In Stock",
+            }
+            res_shared = handler.run_monitor(
+                config_path=cfg_path,
+                state_store=store,
+                webhook_url="https://discord.com/api/webhooks/1/stock",
+                ops_webhook_url="https://discord.com/api/webhooks/2/ops",
+                notify_on_no_change=True,
+                scrape_fn=lambda _: {
+                    "targets": {
+                        "mtg_pre_orders": {"ok": True, "items": [shared_item]},
+                        "wotc_mtg": {"ok": True, "items": [shared_item]},
+                    }
+                },
+                notify_fn=fake_notify,
+            )
+            self.assertEqual(len(res_shared["alerts"]["new_in_stock"]), 2)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["url"], "https://discord.com/api/webhooks/1/stock")
+            self.assertEqual(len(sent[0]["payload"]["embeds"]), 1)
+            self.assertIn("Hobbiesville — MTG Pre-Orders", sent[0]["payload"]["embeds"][0]["author"]["name"])
+
 
 if __name__ == "__main__":
     unittest.main()

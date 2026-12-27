@@ -110,6 +110,42 @@ class ValidateConfigTests(unittest.TestCase):
         self.assertTrue(any("max_retries" in e for e in errors))
         self.assertTrue(any("max_pages" in e for e in errors))
 
+    def test_optional_shadow_filter_and_delay_validation(self) -> None:
+        cfg = _valid_config()
+        cfg["sites"]["example"]["request_delay_seconds"] = 1.2
+        cfg["targets"][0]["enabled"] = True
+        cfg["targets"][0]["notify"] = False
+        cfg["targets"][0]["filters"] = {
+            "include_keywords": ["mtg"],
+            "exclude_keywords": ["d&d "],
+            "include_product_types": ["Booster Box"],
+            "exclude_product_types": ["Books"],
+        }
+        self.assertEqual(validate_config.validate_config(cfg), [])
+
+        bad = _valid_config()
+        bad["sites"]["example"]["request_delay_seconds"] = -0.5
+        bad["targets"][0]["enabled"] = "yes"
+        bad["targets"][0]["notify"] = 0
+        bad["targets"][0]["filters"] = {
+            "bogus_key": ["x"],
+            "include_keywords": [""],
+        }
+        errors = validate_config.validate_config(bad)
+        self.assertTrue(any("request_delay_seconds" in e for e in errors))
+        self.assertTrue(any("enabled must be a boolean" in e for e in errors))
+        self.assertTrue(any("notify must be a boolean" in e for e in errors))
+        self.assertTrue(any("unknown key 'bogus_key'" in e for e in errors))
+        self.assertTrue(any("filters.include_keywords" in e for e in errors))
+
+        bad_delay_bool = _valid_config()
+        bad_delay_bool["sites"]["example"]["request_delay_seconds"] = True
+        self.assertTrue(any("request_delay_seconds" in e for e in validate_config.validate_config(bad_delay_bool)))
+
+        bad_filters_type = _valid_config()
+        bad_filters_type["targets"][0]["filters"] = ["mtg"]
+        self.assertTrue(any("filters must be a JSON object" in e for e in validate_config.validate_config(bad_filters_type)))
+
 
 if __name__ == "__main__":
     unittest.main()

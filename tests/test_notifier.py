@@ -388,6 +388,73 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         sleep_mock.assert_called_once_with(0.1)
 
+    def test_shadow_alerts_ignored_and_do_not_overwrite_live(self) -> None:
+        shadow_only = {
+            "run_at": "2026-12-27T20:00:00Z",
+            "alerts": {
+                "restocks": [
+                    {
+                        "target_id": "wotc_mtg",
+                        "target_name": "Hobbiesville — WotC MTG (Shadow)",
+                        "site": "hobbiesville",
+                        "handle": "secret-lair-dune",
+                        "title": "MTG X Secret Lair x Dune",
+                        "notify": False,
+                    }
+                ],
+                "new_in_stock": [
+                    {
+                        "target_id": "wotc_mtg",
+                        "target_name": "Hobbiesville — WotC MTG (Shadow)",
+                        "site": "hobbiesville",
+                        "handle": "early-access-sw",
+                        "title": "(Early Access) MTG x Star Wars",
+                        "notify": False,
+                    }
+                ],
+                "new_other": [],
+            },
+            "errors": [],
+        }
+        self.assertEqual(notifier.build_stock_discord_messages(shadow_only), [])
+
+        mixed = {
+            "run_at": "2026-12-27T20:00:00Z",
+            "alerts": {
+                "restocks": [
+                    {
+                        "target_id": "wotc_mtg",
+                        "target_name": "Hobbiesville — WotC MTG (Shadow)",
+                        "site": "hobbiesville",
+                        "handle": "shared-box",
+                        "title": "Shadow Title Should Not Win",
+                        "price": "$999.99",
+                        "notify": False,
+                    },
+                    {
+                        "target_id": "mtg_pre_orders",
+                        "target_name": "Hobbiesville — MTG Pre-Orders",
+                        "target_url": "https://www.hobbiesville.com/collections/magic-the-gathering-pre-orders",
+                        "site": "hobbiesville",
+                        "handle": "shared-box",
+                        "title": "Shared MTG Box",
+                        "price": "$199.99",
+                        "url": "https://www.hobbiesville.com/collections/magic-the-gathering-pre-orders/products/shared-box",
+                    },
+                ],
+                "new_in_stock": [],
+                "new_other": [],
+            },
+            "errors": [],
+        }
+        payloads = notifier.build_stock_discord_messages(mixed)
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(len(payloads[0]["embeds"]), 1)
+        embed = payloads[0]["embeds"][0]
+        self.assertEqual(embed["title"], "Shared MTG Box")
+        self.assertIn("Hobbiesville — MTG Pre-Orders", embed["author"]["name"])
+        self.assertNotIn("Shadow", embed["author"]["name"])
+
 
 if __name__ == "__main__":
     unittest.main()
