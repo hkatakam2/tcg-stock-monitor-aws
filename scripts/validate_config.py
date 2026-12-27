@@ -12,6 +12,16 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "targets.json"
 REQUIRED_TARGET_FIELDS = ("id", "site", "name", "state_file", "url")
 
 
+ALLOWED_FILTER_KEYS = frozenset(
+    {
+        "include_keywords",
+        "exclude_keywords",
+        "include_product_types",
+        "exclude_product_types",
+    }
+)
+
+
 def _is_non_empty_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -82,6 +92,12 @@ def validate_config(config: Any) -> list[str]:
                 max_pages = site_cfg["max_pages"]
                 if not _is_int(max_pages) or max_pages < 1:
                     errors.append(f"Site '{site_name}' max_pages must be an integer >= 1: {max_pages!r}")
+            if "request_delay_seconds" in site_cfg:
+                delay = site_cfg["request_delay_seconds"]
+                if not _is_number(delay) or delay < 0:
+                    errors.append(
+                        f"Site '{site_name}' request_delay_seconds must be a non-negative number: {delay!r}"
+                    )
             if site_cfg.get("currency") != "USD":
                 errors.append(f"Site '{site_name}' currency must be 'USD': {site_cfg.get('currency')!r}")
             if site_cfg.get("currency_prefix") != "$":
@@ -131,6 +147,26 @@ def validate_config(config: Any) -> list[str]:
         url = target.get("url")
         if _is_non_empty_str(url) and not _is_valid_https_url(url):
             errors.append(f"{label} url must be a valid https:// URL: {url!r}")
+
+        if "enabled" in target and not isinstance(target["enabled"], bool):
+            errors.append(f"{label} enabled must be a boolean: {target['enabled']!r}")
+
+        if "notify" in target and not isinstance(target["notify"], bool):
+            errors.append(f"{label} notify must be a boolean: {target['notify']!r}")
+
+        if "filters" in target:
+            filters = target["filters"]
+            if not isinstance(filters, dict):
+                errors.append(f"{label} filters must be a JSON object.")
+            else:
+                for key, value in filters.items():
+                    if key not in ALLOWED_FILTER_KEYS:
+                        errors.append(f"{label} filters contains unknown key '{key}'.")
+                        continue
+                    if not isinstance(value, list) or not all(_is_non_empty_str(entry) for entry in value):
+                        errors.append(
+                            f"{label} filters.{key} must be a list of non-empty strings."
+                        )
 
     return errors
 

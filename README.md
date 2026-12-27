@@ -5,6 +5,8 @@
 100% cloud-hosted monitor that checks Trading Card Game (TCG) product pages every hour for **new in-stock listings** and **restocks**, with **zero AI agents** in the runtime loop and **nothing running on your laptop**.
 
 > **Stakeholder & Leadership Overview:** See [docs/PROJECT_OVERVIEW.md](docs/PROJECT_OVERVIEW.md) for business value, end-to-end architecture, problems solved, cost breakdown, and the expansion roadmap.
+>
+> **Active Experiment (Source of Truth):** See [docs/SHADOW_TEST_HOBBIESVILLE_MTG.md](docs/SHADOW_TEST_HOBBIESVILLE_MTG.md) for the 3–5 day Hobbiesville MTG coverage comparison test (`mtg_pre_orders` live + `wotc_mtg` shadow, keeping all 5 existing targets including `pokemon_online`).
 
 ## Architecture
 
@@ -14,12 +16,12 @@ EventBridge Scheduler (rate(1 hour))
         ▼
 AWS Lambda (ARM64 Docker image: Playwright + Chromium)
         │  1. Downloads baselines/*.json & run_health.json from S3 to /tmp
-        │  2. Scrapes all 5 targets via hybrid HTTP-first Shopify /products.json (with retry & Playwright fallback)
-        │     • Hobbiesville: direct HTTP /products.json pagination (Playwright fallback; avoids storepass.co 403)
+        │  2. Scrapes all configured targets via hybrid HTTP-first Shopify /products.json (with retry & Playwright fallback)
+        │     • Hobbiesville: direct HTTP /products.json pagination (shared host cookies, 1.2s pacing, Playwright fallback; avoids storepass.co 403)
         │     • Layton Gaming: direct HTTP /products.json pagination (Playwright + DOM grid fallback)
         │  3. Runs pure stdlib monitor.batch_diff(..., allow_init=True)
         │  4. Uploads updated baselines & run_health.json back to S3
-        │  5. Logs exact alerts & per-target stats to CloudWatch; sends deduplicated Discord alerts
+        │  5. Logs exact alerts & per-target stats to CloudWatch; sends deduplicated Discord alerts (skipping notify: false shadow targets)
         ▼
   ┌───────────┬───────────────┐
   ▼           ▼               ▼
@@ -38,7 +40,7 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
 
 | Path | Purpose |
 | :--- | :--- |
-| `targets.json` | Monitored collections and site extraction rules |
+| `targets.json` | Monitored collections, optional `notify` / `filters` rules, and site extraction/pacing rules |
 | `src/monitor.py` | Pure Python stdlib diff & health engine (zero network calls) |
 | `src/scraper.py` | Hybrid Shopify HTTP-first `products.json` scraper with headless Playwright/Chromium and DOM fallback |
 | `src/notifier.py` | Deduplicated Discord webhook builder & sender (stdlib `urllib`) |
@@ -56,6 +58,7 @@ AWS Lambda (ARM64 Docker image: Playwright + Chromium)
 | `AGENTS.md` | Concise rules for AI coding agents working on this repo |
 | `tests/` | Isolated unit tests (no AWS or internet required) |
 | `docs/PROJECT_OVERVIEW.md` | Stakeholder overview: business value, architecture, challenges solved, costs, and roadmap |
+| `docs/SHADOW_TEST_HOBBIESVILLE_MTG.md` | Source of truth for the Hobbiesville MTG Pre-Orders (live) & WotC MTG (shadow) coverage test |
 
 ## Deploying to AWS
 

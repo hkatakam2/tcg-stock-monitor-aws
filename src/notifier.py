@@ -161,6 +161,8 @@ def collect_alerts(
     for item in raw_restocks:
         if not isinstance(item, dict):
             continue
+        if item.get("notify") is False:
+            continue
         key = _alert_dedupe_key(item)
         if key in restock_map:
             _merge_alert_item(restock_map[key], item)
@@ -173,6 +175,8 @@ def collect_alerts(
     new_in_stock: List[Dict[str, Any]] = []
     for item in raw_new_in_stock:
         if not isinstance(item, dict):
+            continue
+        if item.get("notify") is False:
             continue
         key = _alert_dedupe_key(item)
         if key in restock_map:

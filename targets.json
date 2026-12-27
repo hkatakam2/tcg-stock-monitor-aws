@@ -8,7 +8,8 @@
       "max_pages": 40,
       "currency": "USD",
       "currency_prefix": "$",
-      "notes": "Uses direct HTTP pagination against first-party Shopify /collections/<handle>/products.json?limit=250&page=N&currency=USD for full-catalog USD tracking (avoiding storepass.co), with automatic Playwright fallback if direct HTTP is blocked."
+      "request_delay_seconds": 1.2,
+      "notes": "Uses direct HTTP pagination against first-party Shopify /collections/<handle>/products.json?limit=250&page=N&currency=USD with shared host cookies, 1.2s request pacing, and Playwright fallback if direct HTTP is blocked."
     },
     "laytongaming": {
       "base_url": "https://laytongaming.com",
@@ -61,6 +62,61 @@
       "name": "Layton Gaming — Pokémon Online",
       "state_file": "baselines/laytongaming-pokemon-online.json",
       "url": "https://laytongaming.com/collections/pokemon-online?sort_by=created-descending"
+    },
+    {
+      "id": "mtg_pre_orders",
+      "site": "hobbiesville",
+      "name": "Hobbiesville — MTG Pre-Orders",
+      "state_file": "baselines/hobbiesville-mtg-pre-orders.json",
+      "url": "https://www.hobbiesville.com/collections/magic-the-gathering-pre-orders?sort_by=created-descending"
+    },
+    {
+      "id": "wotc_mtg",
+      "site": "hobbiesville",
+      "name": "Hobbiesville — WotC MTG (Shadow)",
+      "state_file": "baselines/hobbiesville-wotc-mtg.json",
+      "url": "https://www.hobbiesville.com/collections/wizards-of-the-coast?sort_by=created-descending",
+      "notify": false,
+      "filters": {
+        "include_keywords": [
+          "mtg",
+          "magic: the gathering",
+          "magic the gathering",
+          "magicthegathering",
+          "secret lair",
+          "booster box",
+          "booster pack",
+          "commander deck",
+          "prerelease"
+        ],
+        "exclude_product_types": [
+          "Books",
+          "Print Books",
+          "Comic Book",
+          "Role Playing Game",
+          "Miniature",
+          "Board Games",
+          "Dice",
+          "Single",
+          "Homeware",
+          "Playmat",
+          "Event",
+          "Sleeves",
+          "Binder",
+          "Tin"
+        ],
+        "exclude_keywords": [
+          "dungeons & dragons - 5th edition",
+          "dungeons and dragons 5th edition",
+          "dungeons & dragons: 5e",
+          "d&d: 5e",
+          "d&d ",
+          "fleece throw blanket",
+          "tin lunch box",
+          "categories:role playing games",
+          "categories:supplies"
+        ]
+      }
     }
   ]
 }
